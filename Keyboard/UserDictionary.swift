@@ -100,9 +100,22 @@ final class UserDictionaryStore {
 
     /// よみの正規化。前後の空白を取り、カタカナをひらがなへそろえる
     /// (変換対象はひらがなで来るため、索引キーはひらがなで統一する)。
+    /// applyingTransform (.hiraganaToKatakana の逆) は使わない: ICU の
+    /// 変換は長音符 ー を直前の母音へ展開してしまう (タワー → たわあ)
+    /// ため、読みが変わってしまう。カタカナの範囲だけをコードポイント
+    /// のずらしで写し、ー と ・ はそのまま残す。
     static func normalizedReading(_ raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.applyingTransform(.hiraganaToKatakana, reverse: true) ?? trimmed
+        var scalars = String.UnicodeScalarView()
+        for scalar in trimmed.unicodeScalars {
+            if (0x30A1...0x30F6).contains(scalar.value),
+               let mapped = UnicodeScalar(scalar.value - 0x60) {
+                scalars.append(mapped)
+            } else {
+                scalars.append(scalar)
+            }
+        }
+        return String(scalars)
     }
 
     /// 表記の正規化。前後の空白・改行だけを取り除く (中身は自由)。

@@ -41,6 +41,9 @@ final class UserDictionaryTests: XCTestCase {
         XCTAssertTrue(store.add(reading: "トウキョウ", surface: "東京"))
         XCTAssertEqual(store.entries.first?.reading, "とうきょう")
         XCTAssertEqual(store.packData().surfaces(forKana: "とうきょう"), ["東京"])
+        // 長音符は母音へ展開せず、そのまま保持する (タワー → たわあ にしない)。
+        XCTAssertTrue(store.add(reading: "トウキョウタワー", surface: "東京タワー"))
+        XCTAssertEqual(store.entries.last?.reading, "とうきょうたわー")
     }
 
     func testUpdateAndRemoveAndMove() {
