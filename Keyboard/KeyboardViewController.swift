@@ -2155,6 +2155,9 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     private func autocorrectEnglishWord(delimiter: String) -> Bool {
         guard !symbols, let lexicon = englishLexicon else { return false }
         let typed = currentEnglishWord()
+        // メールアドレスやドメインの途中では直さない (icloud → cloud 誤爆対策)。
+        if let before = activeDocument.before,
+           EnglishLexicon.isAutocorrectSuppressed(documentBefore: before, currentWord: typed) { return false }
         guard typed.count >= 3, typed.allSatisfy({ $0.isASCII && ($0.isLetter || $0 == "'") }),
               let correction = lexicon.autocorrect(for: typed.lowercased()) else { return false }
         for _ in 0..<typed.count { editor.deleteBackward() }

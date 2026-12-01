@@ -4,8 +4,8 @@ import XCTest
 final class EnglishSuggestTests: XCTestCase {
     private let lexicon = EnglishLexicon(
         words: ["the", "thanks", "thank", "this", "that", "receive", "keyboard", "apple",
-                "apply", "app", "hello", "world", "cat", "address", "occurred", "you"],
-        frequencies: [222, 122, 130, 200, 210, 137, 118, 150, 140, 160, 170, 165, 90, 145, 100, 180])
+                "apply", "app", "hello", "world", "cat", "address", "occurred", "you", "cloud"],
+        frequencies: [222, 122, 130, 200, 210, 137, 118, 150, 140, 160, 170, 165, 90, 145, 100, 180, 114])
 
     func testCompletionsAreFrequencyOrderedAndExcludeExactWord() {
         XCTAssertEqual(lexicon.completions(for: "th", limit: 3), ["the", "that", "this"])
@@ -35,6 +35,31 @@ final class EnglishSuggestTests: XCTestCase {
         XCTAssertNil(lexicon.autocorrect(for: "the"))      // 辞書にある語は直さない
         XCTAssertNil(lexicon.autocorrect(for: "zqxj"))     // 近い候補が無ければ直さない
         XCTAssertNil(lexicon.autocorrect(for: "ap"))       // 短すぎる語は直さない
+    }
+
+    func testAutocorrectWouldEatLeadingIOfIcloud() {
+        // 誤爆の再現 (2026-12-01 実機報告): icloud は辞書に無く、1編集の
+        // cloud (頻度114) が修正先として返る。文中の自動修正としては仕様
+        // だが、メールアドレス文脈では下の抑制で止める。
+        XCTAssertEqual(lexicon.autocorrect(for: "icloud"), "cloud")
+    }
+
+    func testAutocorrectSuppressedInsideEmailAndDottedTokens() {
+        // メールアドレスのドメイン部は直さない
+        XCTAssertTrue(EnglishLexicon.isAutocorrectSuppressed(
+            documentBefore: "rubbish_rubbish@icloud", currentWord: "icloud"))
+        // ドメイン・URL の途中も直さない
+        XCTAssertTrue(EnglishLexicon.isAutocorrectSuppressed(
+            documentBefore: "www.icloud", currentWord: "icloud"))
+        XCTAssertTrue(EnglishLexicon.isAutocorrectSuppressed(
+            documentBefore: "https://icloud", currentWord: "icloud"))
+        // 通常の文では抑制しない
+        XCTAssertFalse(EnglishLexicon.isAutocorrectSuppressed(
+            documentBefore: "I use icloud", currentWord: "icloud"))
+        XCTAssertFalse(EnglishLexicon.isAutocorrectSuppressed(
+            documentBefore: "icloud", currentWord: "icloud"))
+        XCTAssertFalse(EnglishLexicon.isAutocorrectSuppressed(
+            documentBefore: "", currentWord: "icloud"))
     }
 
     func testEnglishCandidatesForRomajiInput() {

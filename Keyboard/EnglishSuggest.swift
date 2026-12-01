@@ -192,6 +192,18 @@ struct EnglishLexicon {
         return []
     }
 
+    /// 自動修正をかけてはいけない文脈か。メールアドレス・URL・ドット連結
+    /// トークン（ドメイン、ファイル名等）の途中の単語は英単語として直して
+    /// はいけない（実害: "rubbish@icloud" の後に "." を打つと icloud が
+    /// cloud に化け、メールアドレスが入力できなかった）。現在の単語より
+    /// 手前で、同じ空白区切りトークン内に "@" "." "/" のいずれかを含めば
+    /// 対象外とする。通常の文（単語の手前が空白か文頭）では抑制しない。
+    static func isAutocorrectSuppressed(documentBefore: String, currentWord: String) -> Bool {
+        let beforeWord = documentBefore.dropLast(currentWord.count)
+        guard let tokenHead = beforeWord.split(whereSeparator: { $0.isWhitespace }).last else { return false }
+        return tokenHead.contains("@") || tokenHead.contains(".") || tokenHead.contains("/")
+    }
+
     /// 区切り文字での確定時に置き換えてよい確信がある場合だけ修正先を返す（スペースでは使わない）。
     /// 辞書にある単語・短すぎる単語は対象外。距離2は頻度が非常に高い語に限る。
     func autocorrect(for word: String) -> String? {
