@@ -19,6 +19,7 @@ struct SettingsView: View {
     @State private var backgroundDragBase: (x: Double, y: Double)?
     @State private var packEnabled: [DictionaryPackID: Bool] = [:]
     private let packStore = DictionaryPackStore()
+    @State private var userDictCount = 0
     @StateObject private var store = StoreManager()
     @State private var gateState: PurchaseState = PurchaseGate.evaluateForDisplay()
     @AppStorage("setupGuide.seen.v1") private var setupGuideSeen = false
@@ -171,6 +172,19 @@ struct SettingsView: View {
                     Text("ON の辞書だけを読み込みます。SNS の候補は、変換候補の先頭に出ます。")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
+                Section("ユーザー辞書") {
+                    NavigationLink {
+                        UserDictionaryView()
+                    } label: {
+                        HStack {
+                            Text("登録した単語")
+                            Spacer()
+                            Text("\(userDictCount)件").foregroundStyle(.secondary)
+                        }
+                    }
+                    Text("人名・地名など、自分で登録した単語は変換候補のいちばん先頭に出ます。ユーザー辞書は無料機能で、体験期間が終わっても使えます。")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
                 Section("定型文") {
                     Text("定型文はキーボードの中で登録・削除します。スペースキーを長押しして「定型文を追加」を選ぶと、そのまま入力して保存できます。")
                         .font(.footnote).foregroundStyle(.secondary)
@@ -214,6 +228,7 @@ struct SettingsView: View {
             .navigationTitle("One Keyboard")
             .onChange(of: layout) { _, value in KeyboardSettings().apply(value) }
             .task {
+                userDictCount = UserDictionaryStore().entries.count
                 packEnabled = DictionaryPackID.allCases.reduce(into: [:]) { $0[$1] = packStore.isEnabled($1) }
                 await store.refresh()
                 // 購入確認で unlocked フラグが書かれた可能性があるので判定し直す。
@@ -226,6 +241,7 @@ struct SettingsView: View {
                 SetupGuideView()
             }
             .onAppear {
+                userDictCount = UserDictionaryStore().entries.count
                 keyboardActivated = KeyboardSettings.lastActivatedAt != nil
                 if backgroundPreviewImage == nil, let name = layout.customAppearance.backgroundImageFileName {
                     backgroundPreviewImage = KeyboardBackgroundImageStore.loadImage(fileName: name)

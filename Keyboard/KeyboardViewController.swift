@@ -148,6 +148,13 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     private let pasteButton = UIButton(type: .custom)
     /// ボタンへ最後に適用したパレット（候補キーと同じ作法）。
     private var pastePaletteApplied: KeyboardPalette?
+    /// アイドル時にホスト側でテキストが選択されているときだけ、候補帯の
+    /// 右端 (ペーストボタンの左隣) へ出す辞書登録ボタン。タップすると
+    /// 選択テキストを表記として、よみをその場で打つ登録フローが開く。
+    /// ペーストボタンと同じくアイコンのみ・帯は常時表示なので、
+    /// 出し入れでレイアウトは動かない。
+    private let userDictButton = UIButton(type: .custom)
+    private var userDictPaletteApplied: KeyboardPalette?
     /// 着せ替えの実効パレット（rebuildCanvas のたびに設定から解決する）。
     /// OFF では現行色と一致する standard になる。
     private var currentPalette = KeyboardPalette.standard(dark: true)
@@ -173,12 +180,27 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     private let dictionaryLibrary = DictionaryPackLibrary()
     private let selectionHistory = SelectionHistoryStore()
     private var packExtraValues: Set<String> = []
+    /// ユーザー辞書 (無料機能)。ストアは App Group 共有で、ホストアプリの
+    /// 編集とキーボード内登録の両方がここへ書く。索引 (packData) は
+    /// エントリが変わったときだけ組み直す。
+    private let userDictionaryStore = UserDictionaryStore()
+    private var userDictionaryData = DictionaryPackData()
+    private var userDictionarySnapshot: [UserDictionaryEntry] = []
+    private var userDictExtraValues: Set<String> = []
     private var pendingAutocorrectUndo: (original: String, corrected: String, delimiter: String)?
     private var activeDocument: KeyboardDocument { documentOverride ?? ProxyDocument(textDocumentProxy) }
     private var captureDocument: BufferDocument?
     private var isCapturing: Bool { captureDocument != nil }
-    /// 編集中の定型文の位置（新規登録なら nil）。
-    private var captureEditingIndex: Int?
+    /// 登録パネル (キャプチャ) の用途。定型文の登録・編集と、ユーザー
+    /// 辞書のクイック登録 (表記は選択テキストで固定、よみだけを打つ)
+    /// で同じパネルとバッファを使い回す。
+    private enum CapturePurpose {
+        /// 定型文。編集中の位置 (新規登録なら nil)。
+        case phrase(editingIndex: Int?)
+        /// ユーザー辞書。表記は開始時点で確定している。
+        case userDictionary(surface: String)
+    }
+    private var capturePurpose: CapturePurpose = .phrase(editingIndex: nil)
     private var captureText = ""
     private var captureCursorOffset = 0
     private var captureCursorVisible = true
@@ -308,6 +330,16 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         pasteButton.accessibilityLabel = "ペースト"
         pasteButton.addTarget(self, action: #selector(pasteButtonTapped), for: .touchUpInside)
         candidateStrip.addSubview(pasteButton)
+        // 辞書登録ボタン（ペーストボタンと同じ作法）。表示の判断は
+        // updatePasteButton がペーストボタンと一緒に担う。
+        userDictButton.isHidden = true
+        userDictButton.tintColor = currentPalette.candidateText.uiColor
+        userDictButton.setImage(UIImage(systemName: "text.book.closed"), for: .normal)
+        userDictButton.setPreferredSymbolConfiguration(UIImage.SymbolConfiguration(pointSize: 15), forImageIn: .normal)
+        userDictButton.accessibilityIdentifier = "userDictButton"
+        userDictButton.accessibilityLabel = "選択したテキストを辞書に登録"
+        userDictButton.addTarget(self, action: #selector(userDictButtonTapped), for: .touchUpInside)
+        candidateStrip.addSubview(userDictButton)
         // build 56/58: 高さ交渉用の Auto Layout 足場（不可視の sizer）は
         // 候補帯の中ではなくルート直下に置く（candidateSizer のコメント
         // 参照）。帯の高さに連動させるため height は candidateStrip の
@@ -927,13 +959,49 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
             && (isJapanese ? candidates.isEmpty : englishSuggestions.isEmpty)
         let idle = composition.isEmpty && stripEmpty
             && !isPicking && !isClipboardPicking && !isEmojiPicking && !isCapturing
-        guard idle else { pasteButton.isHidden = true; return }
+        guard idle else { pasteButton.isHidden = true; userDictButton.isHidden = true; return }
         if pastePaletteApplied != currentPalette {
             pasteButton.tintColor = currentPalette.candidateText.uiColor
             pastePaletteApplied = currentPalette
         }
         pasteButton.isHidden = false
         layoutPasteButton()
+        updateUserDictButton()
+    }
+
+    /// 辞書登録ボタンの表示。アイドル時にホスト側でテキストが選択
+    /// されているときだけ出す (updatePasteButton の idle 判定を通過した
+    /// 後でのみ呼ばれる)。選択が無ければ隠す。選択テキストの読み取りは
+    /// この表示判定の瞬間だけで、タップ時にもう一度取り直す。
+    private func updateUserDictButton() {
+        let selected = textDocumentProxy.selectedText
+            .map(UserDictionaryStore.normalizedSurface) ?? ""
+        guard UserDictionaryStore.isValidSurface(selected) else {
+            userDictButton.isHidden = true
+            return
+        }
+        if userDictPaletteApplied != currentPalette {
+            userDictButton.tintColor = currentPalette.candidateText.uiColor
+            userDictPaletteApplied = currentPalette
+        }
+        userDictButton.isHidden = false
+        layoutUserDictButton()
+    }
+
+    /// 辞書登録ボタンをペーストボタンの左隣へ置く（固定幅のアイコンボタン）。
+    private func layoutUserDictButton() {
+        guard !userDictButton.isHidden, candidateStrip.bounds.width > 0 else { return }
+        userDictButton.frame = CGRect(x: candidateStrip.bounds.width - 92, y: 0,
+                                      width: 44, height: candidateStripHeight)
+    }
+
+    /// 辞書登録ボタン: 選択中のテキストを表記として登録フローを開く。
+    /// 表記はここで確定させ、フロー中はよみだけを打つ (beginUserDictCapture)。
+    @objc private func userDictButtonTapped() {
+        guard let raw = textDocumentProxy.selectedText else { return }
+        let surface = UserDictionaryStore.normalizedSurface(raw)
+        guard UserDictionaryStore.isValidSurface(surface) else { return }
+        beginUserDictCapture(surface: surface)
     }
     /// ペーストボタンを候補帯の右端へ置く（固定幅のアイコンボタン）。
     private func layoutPasteButton() {
@@ -1222,7 +1290,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         hidePhrasePicker()
         hideClipboardPanel()
         syncHostChange(); commitCurrent()
-        captureEditingIndex = editingIndex
+        capturePurpose = .phrase(editingIndex: editingIndex)
         captureTitle.text = editingIndex != nil ? "定型文を編集" : "定型文を登録"
         let document = BufferDocument()
         document.onChange = { [weak self] text, cursorOffset in
@@ -1238,6 +1306,12 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         captureCursorVisible = true
         if !initialText.isEmpty { document.loadInitialText(initialText) }
         renderCaptureDisplay()
+        startCaptureBlinkTimer()
+        updateCaptureStrip()
+        view.setNeedsLayout()
+    }
+    /// 登録パネルの自前カーソルの点滅タイマー (定型文・辞書で共用)。
+    private func startCaptureBlinkTimer() {
         captureBlinkTimer?.invalidate()
         captureBlinkTimer = Timer.scheduledTimer(withTimeInterval: 0.55, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
@@ -1246,12 +1320,47 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
                 self.renderCaptureDisplay()
             }
         }
+    }
+    /// ユーザー辞書のクイック登録。表記はホスト側の選択テキストで
+    /// 確定済みなので、パネルではよみだけを打つ。バッファへの入力は
+    /// 定型文登録と同じ経路 (documentOverride の差し替え) で、変換
+    /// エンジンごとバッファへ向く。無料機能なので購入状態では止めない。
+    /// 保存時の検証に通らなければパネルは開いたままにして直せるように
+    /// する (endCapture 側)。通常入力への影響は、パネル表示中だけ
+    /// 入力先がバッファに替わることに限る。
+    private func beginUserDictCapture(surface: String) {
+        guard !isCapturing else { return }
+        buildPanelsIfNeeded()
+        hidePhrasePicker()
+        hideClipboardPanel()
+        hideEmojiPanel()
+        syncHostChange(); commitCurrent()
+        capturePurpose = .userDictionary(surface: surface)
+        captureTitle.text = "単語を登録"
+        let document = BufferDocument()
+        document.onChange = { [weak self] text, cursorOffset in
+            guard let self else { return }
+            self.captureText = text
+            self.captureCursorOffset = cursorOffset
+            self.renderCaptureDisplay()
+        }
+        captureDocument = document
+        documentOverride = document
+        captureText = ""
+        captureCursorOffset = 0
+        captureCursorVisible = true
+        renderCaptureDisplay()
+        startCaptureBlinkTimer()
         updateCaptureStrip()
         view.setNeedsLayout()
     }
     /// 登録・編集パネルの表示。ラベルにはシステムのカーソルが付かないので、
     /// 現在位置に「|」を差し込んで点滅させる（色を消すだけなので幅は動かない）。
     private func renderCaptureDisplay() {
+        if case .userDictionary(let surface) = capturePurpose {
+            renderUserDictCaptureDisplay(surface: surface)
+            return
+        }
         let font = captureDisplay.font ?? .systemFont(ofSize: 20)
         let baseColor: UIColor = currentPalette.panelText.uiColor
         let cursorColor: UIColor = captureCursorVisible ? .systemBlue : .clear
@@ -1270,33 +1379,95 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         attr.addAttribute(.foregroundColor, value: cursorColor, range: NSRange(location: utf16Offset, length: 1))
         captureDisplay.attributedText = attr
     }
+    /// 辞書登録パネルの表示。1行目に確定済みの表記、2行目によみの
+    /// 入力欄 (自前カーソル付き) を出す。カーソルの仕組みは定型文側と
+    /// 同じで、属性付き文字列へ「|」を差し込んで点滅させる。
+    private func renderUserDictCaptureDisplay(surface: String) {
+        let font = captureDisplay.font ?? .systemFont(ofSize: 20)
+        let baseColor: UIColor = currentPalette.panelText.uiColor
+        let cursorColor: UIColor = captureCursorVisible ? .systemBlue : .clear
+        let attr = NSMutableAttributedString(
+            string: surface + "\n", attributes: [.font: font, .foregroundColor: baseColor])
+        if captureText.isEmpty {
+            attr.append(NSAttributedString(string: "|", attributes: [.font: font, .foregroundColor: cursorColor]))
+            attr.append(NSAttributedString(
+                string: "よみを入力", attributes: [.font: font, .foregroundColor: UIColor.placeholderText]))
+            captureDisplay.attributedText = attr
+            return
+        }
+        let offset = min(max(captureCursorOffset, 0), captureText.count)
+        var display = captureText
+        let idx = display.index(display.startIndex, offsetBy: offset)
+        let utf16Offset = display.utf16.distance(from: display.utf16.startIndex, to: idx.samePosition(in: display.utf16)!)
+        display.insert("|", at: idx)
+        let readingAttr = NSMutableAttributedString(string: display, attributes: [.font: font, .foregroundColor: baseColor])
+        readingAttr.addAttribute(.foregroundColor, value: cursorColor, range: NSRange(location: utf16Offset, length: 1))
+        attr.append(readingAttr)
+        captureDisplay.attributedText = attr
+    }
     private func endCapture(save: Bool) {
         guard let document = captureDocument else { return }
-        let editingIndex = captureEditingIndex
-        if save {
-            commitCurrent()
-            let text = document.text
-            let truncated = String(text.prefix(PhraseBook.maxLength))
-            if let editingIndex {
-                if !phraseStore.update(at: editingIndex, text), truncated != text,
-                   phraseStore.update(at: editingIndex, truncated) {
+        switch capturePurpose {
+        case .phrase(let editingIndex):
+            if save {
+                commitCurrent()
+                let text = document.text
+                let truncated = String(text.prefix(PhraseBook.maxLength))
+                if let editingIndex {
+                    if !phraseStore.update(at: editingIndex, text), truncated != text,
+                       phraseStore.update(at: editingIndex, truncated) {
+                        presentTruncationAlert()
+                    }
+                } else if !phraseStore.add(text), truncated != text, phraseStore.add(truncated) {
                     presentTruncationAlert()
                 }
-            } else if !phraseStore.add(text), truncated != text, phraseStore.add(truncated) {
-                presentTruncationAlert()
+            } else {
+                resetComposition()
             }
-        } else {
-            resetComposition()
+            finishCapture()
+            // 編集後は一覧へ戻して、書き換わった結果を見せる。
+            if editingIndex != nil { showPhrasePicker() }
+        case .userDictionary(let surface):
+            guard save else {
+                resetComposition()
+                finishCapture()
+                return
+            }
+            commitCurrent()
+            let reading = UserDictionaryStore.normalizedReading(document.text)
+            if let error = UserDictionaryStore.validationError(
+                reading: reading, surface: surface, entries: userDictionaryStore.entries) {
+                // よみの形式が違う場合はパネルを開いたままにして直せる
+                // ようにする。重複は直しようがないので閉じて知らせる。
+                presentUserDictError(error)
+                if error == .duplicate || error == .full { finishCapture() }
+                return
+            }
+            userDictionaryStore.add(reading: reading, surface: surface)
+            finishCapture()
         }
+    }
+    /// 登録パネルの後片付け (用途共通)。
+    private func finishCapture() {
         captureDocument = nil
         documentOverride = nil
-        captureEditingIndex = nil
+        capturePurpose = .phrase(editingIndex: nil)
         captureBlinkTimer?.invalidate()
         captureBlinkTimer = nil
         updateCaptureStrip()
         view.setNeedsLayout()
-        // 編集後は一覧へ戻して、書き換わった結果を見せる。
-        if editingIndex != nil { showPhrasePicker() }
+    }
+    private func presentUserDictError(_ error: UserDictionaryError) {
+        let message: String
+        switch error {
+        case .invalidReading: message = "よみは「かな」で入力してください。"
+        case .invalidSurface: message = "この表記は登録できません。"
+        case .duplicate: message = "この単語はすでに登録されています。"
+        case .full: message = "辞書の登録上限（\(UserDictionaryStore.maxEntries)件）に達しています。"
+        }
+        let alert = UIAlertController(title: "単語を登録できません", message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "OK", style: .default))
+        present(alert, animated: true)
     }
     private func presentTruncationAlert() {
         let alert = UIAlertController(title: "定型文を保存しました",
@@ -1535,7 +1706,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         // 空のときの「基本候補で先埋め」もしない: 単語の打ち始めに [かな, カナ]
         // が一瞬出てから本候補に総入れ替えされる二度表示が、ちらつきの主因。
         // 変換は約5msで返るので、先埋めなしでも空白は知覚できない。
-        if snapshot.isEmpty { candidates = []; englishExtraValues = []; packExtraValues = []; predictedCandidates = [] }
+        if snapshot.isEmpty { candidates = []; englishExtraValues = []; packExtraValues = []; userDictExtraValues = []; predictedCandidates = [] }
         conversionTask?.cancel()
         renderState()
         PerfProbe.shared.record("input", since: inputStamp)
@@ -1572,10 +1743,12 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
             let merged = Array((result + self.baseCandidates()).filter { seen.insert($0).inserted })
             let withEnglish = self.insertEnglishExtras(merged, raw: self.rawRomaji(of: snapshot), kana: snapshot.convertTarget)
             let withPacks = self.insertPackExtras(withEnglish, kana: snapshot.convertTarget)
+            let withUserDict = self.insertUserDictExtras(withPacks, kana: snapshot.convertTarget)
             // 選択履歴は統合の最終段で適用する: 一度確定した候補は
-            // SNS の先頭固定よりも前に来る (優先順位: 履歴 > SNS > その他)。
+            // 先頭固定よりも前に来る (優先順位: 履歴 > ユーザー辞書 >
+            // SNS > その他)。
             let withHistory = SelectionHistoryStore.applyingHistory(
-                self.selectionHistory.choices(for: snapshot.convertTarget), to: withPacks)
+                self.selectionHistory.choices(for: snapshot.convertTarget), to: withUserDict)
             let newCandidates = Array(withHistory.prefix(30))
             let candidatesChanged = newCandidates != self.candidates
             if candidatesChanged { self.candidates = newCandidates }
@@ -1676,9 +1849,37 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         return DictionaryPackLibrary.mergingPacks(
             into: list, pinned: pinned, appended: appended)
     }
-    /// 変換学習に回してよい候補か。英字そのまま候補と辞書パック候補は回さない。
+    /// ユーザー辞書の候補を候補列へ差し込む。無料機能なので購入状態に
+    /// 関係なく常に適用する (insertPackExtras の有料ゲートの外)。
+    /// 完全一致は候補列の最先頭へ固定する — SNS パックの先頭固定よりも
+    /// 前で、変換・リランクの後段の統合なので並び替えでは動かない
+    /// (この後段で選択履歴だけが最終段として勝ち得るのは SNS と同じ)。
+    /// 前方一致の予測は下段の予測帯で、パック予測より前に並べる。
+    /// 索引はストアの読み直し (App Group 共有) のうえ、エントリが
+    /// 変わったときだけ組み直す。読み直し自体は変換完了のたびで、
+    /// 打鍵の経路には載せない。
+    private func insertUserDictExtras(_ list: [String], kana: String) -> [String] {
+        guard isJapanese else { userDictExtraValues = []; return list }
+        userDictionaryStore.reload()
+        if userDictionaryStore.entries != userDictionarySnapshot {
+            userDictionarySnapshot = userDictionaryStore.entries
+            userDictionaryData = userDictionaryStore.packData()
+        }
+        let exact = userDictionaryData.surfaces(forKana: kana)
+        let predicted = kana.count >= 3
+            ? userDictionaryData.prefixSurfaces(forPrefix: kana, limit: 10)
+            : []
+        userDictExtraValues = Set(exact + predicted)
+        let packPredicted = predictedCandidates.filter { !exact.contains($0) }
+        predictedCandidates = UserDictionaryCandidates.mergingPredictions(
+            user: predicted, packs: packPredicted)
+        return UserDictionaryCandidates.pinningExact(exact, into: list)
+    }
+    /// 変換学習に回してよい候補か。英字そのまま候補・辞書パック候補・
+    /// ユーザー辞書候補は回さない。
     private func shouldLearn(_ value: String) -> Bool {
         !englishExtraValues.contains(value) && !packExtraValues.contains(value)
+            && !userDictExtraValues.contains(value)
     }
     private func baseCandidates() -> [String] {
         guard !composition.isEmpty else { return [] }
