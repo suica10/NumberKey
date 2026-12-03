@@ -217,6 +217,15 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     private var userDictionarySnapshot: [UserDictionaryEntry] = []
     private var userDictExtraValues: Set<String> = []
     private var pendingAutocorrectUndo: (original: String, corrected: String, delimiter: String)?
+    /// 直前の文字キー入力を取り消すための記録 (カーソル移動スワイプ用)。
+    private struct KeyRetraction {
+        enum Kind { case hostCharacter, composition }
+        let serial: Int
+        let composition: ComposingText
+        let englishWordMode: Bool
+        let kind: Kind
+    }
+    private var lastKeyRetraction: KeyRetraction?
     private var activeDocument: KeyboardDocument { documentOverride ?? ProxyDocument(textDocumentProxy) }
     private var captureDocument: BufferDocument?
     private var isCapturing: Bool { captureDocument != nil }
@@ -392,7 +401,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         // 出なかったため、コンテナそのものを廃止し、候補キーは renderState で
         // 候補帯の直下に直接配置する（build 58 で帯は candidateStrip）。
         view.addSubview(canvas)
-        canvas.onText = { [weak self] in self?.insert($0) }
+        canvas.onText = { [weak self] in self?.insertFromKey($0) }
         canvas.onAction = { [weak self] in self?.handle($0) }
         canvas.onCaps = { [weak self] in
             guard let self else { return }
@@ -402,6 +411,8 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         canvas.onDeleteHold = { [weak self] in self?.repeatDelete($0) }
         // 英字面の文字キー上の左右スワイプでカーソルを動かす (文字単位)。
         canvas.onCursorMove = { [weak self] in self?.moveCursor($0) }
+        // カーソル移動モードに入ったら、そのタッチの touchDown で入れた文字を取り消す。
+        canvas.onRetractText = { [weak self] in self?.retractLastKey() }
         canvas.configureGlobe = { [weak self] button in
             guard let self else { return }
             button.addAction(UIAction { [weak self] _ in
@@ -1672,6 +1683,43 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         // 括弧候補を消したのに帯が残らないよう、再描画が伴わない
         // アクションでも帯だけは追随させる。
         if hadBracketCandidates, bracketCandidates.isEmpty { renderState(updateMarked: false) }
+    }
+    /// 英字面の文字キーからの入力。文字は従来どおりその場で入力し、同じ
+    /// タッチがカーソル移動のスワイプになった場合に正確に取り消せるよう、
+    /// 入力前の状態を覚えておく (retractLastKey)。
+    private func insertFromKey(_ text: String) {
+        let before = composition, wordMode = englishWordMode
+        let deferring = pendingInput.isDeferringInput
+        insert(text)
+        lastKeyRetraction = nil
+        // Enter の遅延中に積んだ打鍵はまだ適用されていないので取り消せない。
+        guard !deferring else { return }
+        let kind: KeyRetraction.Kind
+        if before.isEmpty && composition.isEmpty {
+            kind = .hostCharacter  // 組成を経ずにホストへ1文字入れた (英字・数字)
+        } else if composition.input.count > before.input.count {
+            kind = .composition  // 組成に1打鍵ぶん足した (確定は起きていない)
+        } else {
+            return  // 確定を伴った等、巻き戻せない入力
+        }
+        lastKeyRetraction = KeyRetraction(serial: keyInputSerial, composition: before,
+                                          englishWordMode: wordMode, kind: kind)
+    }
+    /// 直前の文字キー入力を取り消す (カーソル移動スワイプの開始時)。その後に
+    /// 別の打鍵があれば (通し番号が変わっていれば) 何もしない。
+    private func retractLastKey() {
+        guard let retraction = lastKeyRetraction, retraction.serial == keyInputSerial else { return }
+        lastKeyRetraction = nil
+        switch retraction.kind {
+        case .hostCharacter:
+            hostDeleteBackward()
+            renderState()
+        case .composition:
+            composition = retraction.composition
+            englishWordMode = retraction.englishWordMode
+            selected = nil
+            scheduleConversion()
+        }
     }
     private func insert(_ text: String) {
         keyInputSerial += 1

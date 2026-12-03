@@ -30,6 +30,8 @@ final class KeySwipeGestureRecognizer: UIGestureRecognizer {
     private var tracked: UITouch?
     private var start = CGPoint.zero
     var isTracking: Bool { tracked != nil }
+    /// 追跡中の指が触れたビュー (キー)。
+    var trackedView: UIView? { tracked?.view }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
         for touch in touches {
@@ -86,6 +88,9 @@ final class KeyboardCanvas: UIView, UIGestureRecognizerDelegate {
     var onAction: ((KeyboardAction) -> Void)?
     /// 文字キー上の左右スワイプによるカーソル移動 (右=文末方向が正の文字数)。
     var onCursorMove: ((Int) -> Void)?
+    /// カーソル移動モードに入ったとき、そのタッチの touchDown で入力済みの
+    /// 文字を取り消す (直前の onText 1 回ぶんを巻き戻す)。
+    var onRetractText: (() -> Void)?
     var onDeleteHold: ((UILongPressGestureRecognizer) -> Void)?
     var onCaps: (() -> Void)?
     var configureGlobe: ((UIButton) -> Void)?
@@ -118,14 +123,15 @@ final class KeyboardCanvas: UIView, UIGestureRecognizerDelegate {
 
     // MARK: スワイプジェスチャ (カーソル移動・削除スクラブ)
     //
-    // 英字面の文字キーは、押した時点では入力を保留し、離した時点 (キーの
-    // 内外を問わない) で確定する。押したまま左右へスワイプしてカーソル
-    // 移動モードに入ったら、保留中の文字は入力しない。指がキー外へ流れても
-    // 離せば確定するので入力は落ちず、別のキーが押されたら保留中の文字を
-    // 先に確定するので連打の順序も保たれる。記号面は従来どおり touchDown で
-    // 確定する (スワイプの対象外)。
-    private var pendingCharacter: (key: KeyboardKey, text: String)?
+    // 文字キーは従来どおり touchDown で確定する (打鍵の確定タイミング・順序は
+    // スワイプ導入前と同一)。押したまま左右へスワイプしてカーソル移動モードに
+    // 入ったら、そのタッチの touchDown で入力済みの文字を onRetractText で
+    // 取り消してからカーソルを動かす (開始キーの文字は残らない)。
     private var characterKeys: Set<ObjectIdentifier> = []
+    /// 直近に touchDown で文字を確定したキー。カーソル移動モードに入った
+    /// タッチのキーがこれと同じときだけ取り消す (touchUpInside で確定する
+    /// 長押しメニュー付きの数字キーは、キャンセルで入力されないので取り消さない)。
+    private var lastCommittedOnDownKey: ObjectIdentifier?
     private var cursorTracker = CursorSwipeTracker()
     private var deleteTracker = DeleteSwipeTracker()
     private lazy var cursorSwipe: KeySwipeGestureRecognizer = {
@@ -144,9 +150,14 @@ final class KeyboardCanvas: UIView, UIGestureRecognizerDelegate {
             }
         }
         recognizer.onRecognize = { [weak self] in
-            // カーソル移動モードに入ったら、押していたキーの文字は入力しない。
-            self?.pendingCharacter = nil
-            self?.hidePopup()
+            // カーソル移動モードに入ったら、押していたキーの文字を取り消す。
+            guard let self else { return }
+            self.hidePopup()
+            if let view = self.cursorSwipe.trackedView,
+               self.lastCommittedOnDownKey == ObjectIdentifier(view) {
+                self.lastCommittedOnDownKey = nil
+                self.onRetractText?()
+            }
         }
         recognizer.onReset = { [weak self] in self?.cursorTracker = CursorSwipeTracker() }
         return recognizer
@@ -169,13 +180,6 @@ final class KeyboardCanvas: UIView, UIGestureRecognizerDelegate {
         return recognizer
     }()
 
-    /// 保留中の文字を確定する (except と同じキーなら確定しない)。
-    private func flushPendingCharacter(except key: UIControl? = nil) {
-        guard let pending = pendingCharacter, pending.key !== key else { return }
-        pendingCharacter = nil
-        onText?(pending.text)
-    }
-
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
         guard let recognizer = gestureRecognizer as? KeySwipeGestureRecognizer else { return true }
         // 追跡中は別の指も受け取る (連打で未判定のスワイプを失敗させるため)。
@@ -190,10 +194,8 @@ final class KeyboardCanvas: UIView, UIGestureRecognizerDelegate {
         self.settings = settings; self.shifted = shifted
         self.symbols = symbols; self.japaneseMode = japanese
         palette = settings.resolvedPalette(dark: dark)
-        // 作り直しで保留中の文字を失わない (押下中の作り直しはまれ)。
-        flushPendingCharacter()
         subviews.forEach { $0.removeFromSuperview() }
-        popup = nil; characterRows = []; bottom = []; characterKeys = []
+        popup = nil; characterRows = []; bottom = []; characterKeys = []; lastCommittedOnDownKey = nil
         if cursorSwipe.view == nil { addGestureRecognizer(cursorSwipe) }
         if deleteSwipe.view == nil { addGestureRecognizer(deleteSwipe) }
         lastLayoutFont = -1  // キーを作り直したのでフォントを当て直させる
@@ -222,27 +224,17 @@ final class KeyboardCanvas: UIView, UIGestureRecognizerDelegate {
                           "１":"！", "２":"＠", "３":"＃", "４":"＄", "５":"％", "６":"＾", "７":"＆", "８":"＊", "９":"（", "０":"）"]
         for row in values {
             characterRows.append(row.map { text in
-                // 文字キーは touchUpInside では確定しない: 離す前に指が少しでも
-                // キー外へ流れると入力が落ちる (ユーザーの「文字が抜ける」の
-                // 主因)。記号面は touchDown で確定し、英字面は押下で保留して
-                // 離した時点 (内外とも) で確定する (スワイプでのカーソル移動に
-                // 入ったら入力しないため, 上の「スワイプジェスチャ」参照)。
-                // 長押しメニュー付きの数字キーだけはメニュー選択と二重入力に
-                // ならないよう従来のまま touchUpInside。
-                let deferred = !symbols && alternates[text] == nil
-                let button = makeKey(text, commitOnDown: symbols && alternates[text] == nil,
-                                     action: deferred ? nil : { [weak self] in self?.onText?(text) })
-                if deferred {
-                    button.addAction(UIAction { [weak self, weak button] _ in
-                        guard let self, let button else { return }
-                        self.pendingCharacter = (button, text)
-                    }, for: .touchDown)
-                    button.addAction(UIAction { [weak self, weak button] _ in
-                        guard let self, let button, self.pendingCharacter?.key === button else { return }
-                        self.flushPendingCharacter()
-                    }, for: [.touchUpInside, .touchUpOutside, .touchCancel])
-                }
+                // 文字キーは touchDown で確定する: touchUpInside だと、離す前に
+                // 指が少しでもキー外へ流れると入力が落ちる (ユーザーの
+                // 「文字が抜ける」の主因)。長押しメニュー付きの数字キーだけは
+                // メニュー選択と二重入力にならないよう従来のまま。
+                let commitsOnDown = alternates[text] == nil
+                let button = makeKey(text, commitOnDown: commitsOnDown) { [weak self] in self?.onText?(text) }
                 characterKeys.insert(ObjectIdentifier(button))
+                let id = ObjectIdentifier(button)
+                button.addAction(UIAction { [weak self] _ in
+                    self?.lastCommittedOnDownKey = commitsOnDown ? id : nil
+                }, for: .touchDown)
                 button.accessibilityIdentifier = text
                 if let alternate = alternates[text] {
                     button.menu = UIMenu(children: [UIAction(title: alternate) { [weak self] _ in self?.onText?(alternate) }])
@@ -327,9 +319,6 @@ final class KeyboardCanvas: UIView, UIGestureRecognizerDelegate {
         key.titleLabel?.adjustsFontSizeToFitWidth = true
         key.titleLabel?.minimumScaleFactor = 0.65
         key.accessibilityLabel = title
-        // 別のキーが押されたら、保留中の文字を先に確定する (連打の順序を保つ)。
-        // このキー自身の動作より前に登録する。
-        key.addAction(UIAction { [weak self, weak key] _ in self?.flushPendingCharacter(except: key) }, for: .touchDown)
         if let action { key.addAction(UIAction { _ in action() }, for: commitOnDown ? .touchDown : .touchUpInside) }
         addSubview(key)
         return key
