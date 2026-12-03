@@ -94,13 +94,73 @@ enum TrialStartStore {
 enum PurchaseFlags {
     // KeyboardSettings.appGroupIdentifier と一致させること（あちらは変更しない）。
     static let appGroupIdentifier = "group.jp.onejpkey.NumberKey"
-    private static let unlockedKey = "purchase.unlocked.v1"
+    static let unlockedKey = "purchase.unlocked.v1"
 
     static var isUnlocked: Bool {
         UserDefaults(suiteName: appGroupIdentifier)?.bool(forKey: unlockedKey) ?? false
     }
     static func setUnlocked(_ value: Bool) {
-        UserDefaults(suiteName: appGroupIdentifier)?.set(value, forKey: unlockedKey)
+        setUnlocked(value, in: UserDefaults(suiteName: appGroupIdentifier))
+    }
+    /// 書き込み先を指定する版 (単体テスト用。本番は上の App Group 版を使う)。
+    static func setUnlocked(_ value: Bool, in defaults: UserDefaults?) {
+        defaults?.set(value, forKey: unlockedKey)
+    }
+
+    /// 権利の再計算結果を共有フラグへ反映する (バッチC §24)。
+    /// 権利の有無が確定したときだけ true / false を書き、判定できなかった
+    /// ときは今のフラグを維持する (フェイルオープン)。
+    static func apply(_ decision: EntitlementLogic.Decision, in defaults: UserDefaults?) {
+        guard let value = decision.flagValue else { return }
+        setUnlocked(value, in: defaults)
+    }
+    static func apply(_ decision: EntitlementLogic.Decision) {
+        apply(decision, in: UserDefaults(suiteName: appGroupIdentifier))
+    }
+}
+
+/// StoreKit の Transaction.currentEntitlements から購入権利の有無を決める
+/// 純粋ロジック (バッチC §24)。StoreKit に依存しないので CI で単体テストできる。
+/// StoreManager は列挙を最後まで終えてから一度だけ decide し、その結果を
+/// PurchaseFlags.apply で1回だけ書き込む (列挙中に逐次書き込まない)。
+enum EntitlementLogic {
+    /// 列挙で得た1件分の観測。
+    struct Observation: Equatable {
+        var productID: String
+        /// 署名検証に通ったか (StoreKit の .verified)。
+        var verified: Bool
+        /// 返金・取消済みか (revocationDate が付いている)。
+        var revoked: Bool
+    }
+
+    enum Decision: Equatable {
+        /// 有効な権利が1つ以上ある。
+        case entitled
+        /// 対象プロダクトの有効な権利が無いことを確認できた (未購入・返金・取消)。
+        case notEntitled
+        /// 判定できなかった (対象プロダクトの取引が検証に失敗した)。
+        /// 購入済みの利用者を誤って未購入扱いにしないよう、フラグを書き換えない。
+        case indeterminate
+
+        /// 共有フラグに書く値。判定できなければ nil (書き換えない)。
+        var flagValue: Bool? {
+            switch self {
+            case .entitled: return true
+            case .notEntitled: return false
+            case .indeterminate: return nil
+            }
+        }
+    }
+
+    /// 対象プロダクトについて、検証済みで取消されていない取引が1つでもあれば
+    /// entitled (ファミリー共有などで複数あっても同じ)。それが無く、検証に
+    /// 失敗した取引があれば indeterminate。どちらも無ければ notEntitled
+    /// (列挙が空・すべて取消済み・他のプロダクトのみ)。
+    static func decide(_ observations: [Observation], productID: String = PurchaseLogic.productID) -> Decision {
+        let relevant = observations.filter { $0.productID == productID }
+        if relevant.contains(where: { $0.verified && !$0.revoked }) { return .entitled }
+        if relevant.contains(where: { !$0.verified }) { return .indeterminate }
+        return .notEntitled
     }
 }
 

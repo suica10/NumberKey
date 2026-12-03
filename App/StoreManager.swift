@@ -77,16 +77,25 @@ final class StoreManager: ObservableObject {
         }
     }
 
+    /// 権利を再計算し、App Group の共有フラグへ反映する (バッチC §24)。
+    /// 列挙を最後まで終えてから一度だけ判定し、フラグも1回だけ書く。
+    /// 権利が無いと確定したら false を書く (返金・取消で権利を失った場合に、
+    /// 拡張側が購入済みのまま動き続けないため)。判定できない場合
+    /// (対象プロダクトの取引が検証に失敗した) はフラグを書き換えない。
     func refreshEntitlements() async {
-        var entitled = false
+        var observations: [EntitlementLogic.Observation] = []
         for await result in Transaction.currentEntitlements {
-            if case .verified(let transaction) = result,
-               transaction.productID == PurchaseLogic.productID,
-               transaction.revocationDate == nil {
-                entitled = true
+            switch result {
+            case .verified(let transaction):
+                observations.append(.init(productID: transaction.productID, verified: true,
+                                          revoked: transaction.revocationDate != nil))
+            case .unverified(let transaction, _):
+                observations.append(.init(productID: transaction.productID, verified: false,
+                                          revoked: transaction.revocationDate != nil))
             }
         }
-        isPurchased = entitled
-        if entitled { PurchaseFlags.setUnlocked(true) }
+        let decision = EntitlementLogic.decide(observations)
+        isPurchased = decision == .entitled
+        PurchaseFlags.apply(decision)
     }
 }

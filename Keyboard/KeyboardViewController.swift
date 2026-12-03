@@ -8,6 +8,13 @@ private final class CandidateKey: UIButton {
     var actionRevision = -1
 
     @objc func activate() { onSelect?() }
+
+    /// 無効状態 (変換待ち中の減光, バッチA §14) でも文字色は通常と同じにし、
+    /// 減光は alpha だけで表す (UIButton 既定の淡色表示と二重にしない)。
+    override func setTitleColor(_ color: UIColor?, for state: UIControl.State) {
+        super.setTitleColor(color, for: state)
+        if state == .normal { super.setTitleColor(color, for: .disabled) }
+    }
 }
 
 @MainActor
@@ -19,10 +26,14 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     }
     private let service = ConversionService()
     private var composition = ComposingText()
-    /// LM v3 の文脈条件付け用に、このキーボード自身が確定したテキストを
-    /// 追跡する (ホストの documentContext を打鍵ごとに読み直す往復を避ける
-    /// ため)。変換確定のたびに伸び、外部編集・カーソル移動でリセットする。
-    private var committedContext = ""
+    /// LM v3 の文脈条件付け用に、このキーボード自身がホストへ書き込んだ
+    /// テキストを追跡する (ホストの documentContext を打鍵ごとに読み直す往復を
+    /// 避けるため)。確定・直接挿入のたびに伸び、外部編集・カーソル移動・
+    /// フィールド移動・キーボードを閉じたときに捨てる。メモリ上だけに持ち、
+    /// この VC インスタンスの外へは出さない。規則は CommittedContext を参照
+    /// (バッチE §4)。ホストへの書き込みは hostInsert / hostDeleteBackward /
+    /// commit を通し、editor.insert / deleteBackward を直接呼ばないこと。
+    private var committedContext = CommittedContext()
     private var candidates: [String] = []
     private var selected: Int?
     private var shifted = false
@@ -42,7 +53,15 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     private var bracketCandidates: [String] = []
     private var revision = 0
     private var conversionReady = false
-    private var waitingSpaceCount = 0
+    /// 変換待ち中のスペース・Enter とその後のキー操作 (バッチA §17)。
+    /// 規則は PendingConversionInput を参照。
+    private var pendingInput = PendingConversionInput<() -> Void>()
+    /// 変換待ちが始まった時刻 (候補帯の減光判定用, バッチA §14)。待ちでなければ nil。
+    private var conversionWaitStartedAt: TimeInterval?
+    private var candidateDimTask: Task<Void, Never>?
+    /// 打鍵の通し番号。遅れて届く自動修正が、その後の打鍵を追い越して
+    /// 文書を書き換えないかの確認に使う (バッチA §9)。
+    private var keyInputSerial = 0
     private var conversionTask: Task<Void, Never>?
     private var deleteTimer: Timer?
     /// ルート高さ制約（優先度999）。定数は updateRequestedHeight() が
@@ -177,7 +196,9 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     private var englishSuggestions: [String] = []
     private var englishExtraValues: Set<String> = []
     private let dictionaryStore = DictionaryPackStore()
-    private let dictionaryLibrary = DictionaryPackLibrary()
+    /// 辞書パックの読み込み・パースは専用キューで行う (バッチA §1)。
+    /// 候補統合は読み込み済みのパックだけを使い、打鍵経路を待たせない。
+    private let dictionaryLibrary = DictionaryPackLibrary(loading: .background)
     private let selectionHistory = SelectionHistoryStore()
     private var packExtraValues: Set<String> = []
     /// ユーザー辞書 (無料機能)。ストアは App Group 共有で、ホストアプリの
@@ -632,6 +653,9 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         syncHostChange(); commitCurrent()
         editor.finish()
         resetComposition()
+        // 次回表示時 (別フィールド・別アプリかもしれない) に前回の文脈を
+        // 持ち越さない (バッチE §4)。
+        committedContext.reset()
     }
     /// レイアウト寸法の一括計算結果。要求高さ・候補バーのフレーム・
     /// キャンバスの原点はすべてこの1回の計算から決める。
@@ -830,13 +854,58 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     override func textDidChange(_ textInput: UITextInput?) {
         super.textDidChange(textInput)
         syncHostChange()
+        validateContextAgainstHost()
     }
     override func selectionDidChange(_ textInput: UITextInput?) {
         super.selectionDidChange(textInput)
         syncHostChange()
+        validateContextAgainstHost()
+    }
+    /// ホスト側の変化の通知で、組成 (マーク付きテキスト) が無い状態の
+    /// フィールド移動・アプリ切替・外部編集・カーソル移動を検出し、文脈が
+    /// 実文書とずれていれば捨てる (バッチE §4)。マーク付きテキストがある
+    /// 通常入力中は syncHostChange (hostDidChange) が判定する。
+    /// ホスト往復 (documentContext の読み) はこの通知経路でだけ、文脈が
+    /// 空でないときに限って行い、打鍵の処理経路には載せない。
+    /// キャプチャ中もホストの変化は起こりうるので、入力先のバッファではなく
+    /// ホストの proxy を直接読む。
+    private func validateContextAgainstHost() {
+        guard !committedContext.isEmpty else { return }
+        let host: KeyboardDocument
+        if isCapturing {
+            host = ProxyDocument(textDocumentProxy)
+        } else {
+            // 自分の書き込みの最中に同期で来た通知は対象外 (書き込みは反映済み)。
+            guard !editor.hasMarkedText, !editor.isUpdating else { return }
+            host = activeDocument
+        }
+        committedContext.validate(hostBefore: host.before)
+    }
+    /// ホスト文書への直接挿入 (改行・定型文・ペースト・絵文字・英字・
+    /// スペース・自動修正等)。挿入したテキストを文脈にも反映し、文脈と
+    /// 実文書がずれないようにする (バッチE §4-2)。キャプチャ中はパネルの
+    /// バッファへの挿入なので文脈には反映しない。
+    private func hostInsert(_ text: String) {
+        editor.insert(text)
+        committedContext.append(text, capturing: isCapturing)
+    }
+    /// ホスト文書でカーソル直前の1文字を削除する。文脈も追随させる (§4-3)。
+    private func hostDeleteBackward() {
+        editor.deleteBackward()
+        committedContext.deleteBackward(capturing: isCapturing)
     }
     private func syncHostChange() {
-        if editor.hostDidChange() { committedContext = ""; resetComposition() }
+        guard editor.hostDidChange() else { return }
+        // キャプチャ中の editor はパネルのバッファを見ているので、その変化は
+        // ホストの文脈とは無関係 (ホスト側は validateContextAgainstHost が見る)。
+        if !isCapturing { committedContext.reset() }
+        // ホスト側の変化で組成が破棄される場面。待ち中のスペースは捨ててよい
+        // (バッチA §17 境界条件) が、Enter の遅延中に積んだ打鍵は落とさず、
+        // リセット後にその場で再生する (この呼び出しは新しい打鍵の処理の
+        // 冒頭にあるので、再生は新しい打鍵より先に行われ順序は保たれる)。
+        let replay = pendingInput.flushAsLiteral().events
+        resetComposition()
+        replay.forEach { $0() }
     }
     private func rebuildCanvas() {
         let snapshot = settings.snapshot
@@ -1010,20 +1079,24 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
                                    width: 44, height: candidateStripHeight)
     }
     /// ペーストボタン: クリップボードの文字列をそのまま文書へ挿入する。
-    /// 挿入は定型文と同じ editor.insert（即時確定）を通る。フルアクセスが
+    /// 挿入は定型文と同じ hostInsert（即時確定・文脈へも反映）を通る。フルアクセスが
     /// 無い・文字列が無い・整形後に空になる場合は何もしない。
     @objc private func pasteButtonTapped() {
         guard hasFullAccess, let raw = UIPasteboard.general.string else { return }
         let text = PasteText.sanitized(raw)
         guard !text.isEmpty else { return }
         syncHostChange(); commitCurrent()
-        editor.insert(text)
+        hostInsert(text)
         renderState()
     }
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         KeyboardSettings.recordActivation()
         captureClipboard()
+        // 表示完了後に、有効な辞書パックを専用キューで先読みする (バッチA §1)。
+        // 有料機能として無効な間は読まない。有効集合は共有設定をその場で
+        // 読むので、アプリ側で切り替えた直後でも新しい集合で先読みする。
+        if premiumFeaturesEnabled { dictionaryLibrary.prefetch(store: dictionaryStore) }
     }
     private func showClipboardPanel() {
         buildPanelsIfNeeded()
@@ -1115,7 +1188,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         syncHostChange()
         commitCurrent()
         if !bracketCandidates.isEmpty { bracketCandidates = []; renderState(updateMarked: false) }
-        editor.insert(emoji)
+        hostInsert(emoji)
         recentEmojiStore.record(emoji)
         pendingAutocorrectUndo = nil
         if emojiCategoryIndex == 0 { rebuildEmojiGrid() }
@@ -1187,7 +1260,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
                 self.hideClipboardPanel()
                 self.syncHostChange()
                 self.commitCurrent()
-                self.editor.insert(item)
+                self.hostInsert(item)
             }
             row.onDelete = { [weak self] in
                 self?.clipboardStore.remove(at: index)
@@ -1497,7 +1570,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         let sanitized = PasteText.sanitized(pasted)
         guard !sanitized.isEmpty else { return }
         commitCurrent()
-        editor.insert(sanitized)
+        hostInsert(sanitized)
     }
     @discardableResult
     func applyLayoutString(_ text: String) -> Bool {
@@ -1518,7 +1591,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     private func insertPhrase(_ phrase: String) {
         syncHostChange(); commitCurrent()
         if !bracketCandidates.isEmpty { bracketCandidates = []; renderState(updateMarked: false) }
-        editor.insert(phrase)
+        hostInsert(phrase)
     }
 
     private func setLanguage(_ japanese: Bool) {
@@ -1529,7 +1602,21 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         shifted = false; capsLocked = false; symbols = false; bracketCandidates = []
         rebuildCanvas()
     }
+    /// 変換待ち中に Enter を遅延している間は、キー操作を順序どおり積んで
+    /// true を返す (遅延した確定の後に再生される, バッチA §17)。
+    private func deferIfAwaitingEnter(_ event: @escaping () -> Void) -> Bool {
+        guard pendingInput.isDeferringInput else { return false }
+        pendingInput.enqueue(event)
+        return true
+    }
+    /// 組成があり、表示中の候補がまだその組成の変換結果でない状態。
+    private var isAwaitingConversion: Bool { !composition.isEmpty && !conversionReady }
+
     private func handle(_ action: KeyboardAction) {
+        keyInputSerial += 1
+        // Backspace は Enter 遅延中でも「溜まったスペースの消費」が先に
+        // 効くので、積むかどうかは backspace() 側で判断する。
+        if action != .delete, deferIfAwaitingEnter({ [weak self] in self?.handle(action) }) { return }
         if action != .delete { pendingAutocorrectUndo = nil }
         syncHostChange()
         let hadBracketCandidates = !bracketCandidates.isEmpty
@@ -1548,7 +1635,15 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
             else { space() }
         case .enter:
             if isCapturing && composition.isEmpty { endCapture(save: true) }
-            else if composition.isEmpty { editor.insert("\n") }
+            else if composition.isEmpty {
+                // 英字の文末ピリオドは改行で確定したときにも判定する (バッチD §3)。
+                let afterPeriod = prepareAutocorrectAfterPeriod(whitespace: "\n")
+                hostInsert("\n")
+                if let afterPeriod { scheduleAutocorrect(afterPeriod) }
+            }
+            // 変換待ち中でスペースが溜まっていれば、確定は結果到着まで遅延する
+            // (溜まったスペースを選択に使ってから確定する, バッチA §17)。
+            else if isAwaitingConversion, pendingInput.enter() == .deferred { }
             else { commitCurrent() }
         case .paste: showClipboardPanel()
         }
@@ -1557,12 +1652,22 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         if hadBracketCandidates, bracketCandidates.isEmpty { renderState(updateMarked: false) }
     }
     private func insert(_ text: String) {
+        keyInputSerial += 1
+        if deferIfAwaitingEnter({ [weak self] in self?.insert(text) }) { return }
         syncHostChange()
         let hadBracketCandidates = !bracketCandidates.isEmpty
         bracketCandidates = []
-        if !isJapanese, !symbols, composition.isEmpty, text.count == 1, ".?!,".contains(text) {
-            autocorrectEnglishWord(delimiter: text)
+        // 区切り文字での自動修正は、挿入「前」の文書で対象語と抑制判定だけを
+        // 決め、区切り文字の挿入後に探索・置き換えを行う (バッチA §9)。
+        // 「.」は打った瞬間には直さない (ドメインの先頭ラベルを化けさせない)。
+        // 文末のピリオドかどうかは次の空白で判定する (バッチD §3 案A,
+        // prepareAutocorrectAfterPeriod)。
+        var deferredAutocorrect: EnglishLexicon.DeferredAutocorrect?
+        if !isJapanese, !symbols, composition.isEmpty,
+           EnglishLexicon.DeferredAutocorrect.triggersImmediately(text) {
+            deferredAutocorrect = prepareAutocorrect(delimiter: text)
         }
+        defer { if let deferredAutocorrect { scheduleAutocorrect(deferredAutocorrect) } }
         let roman = text.count == 1 && text.first.map { $0.isASCII && ($0.isLetter || $0 == "'") } == true
         let isRomanInput = roman && !symbols
         if isJapanese && (isRomanInput || !composition.isEmpty) {
@@ -1595,7 +1700,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         } else {
             commitCurrent()
             let committedText = isJapanese && symbols ? japaneseFullWidth(text) : text
-            editor.insert(shifted && !isJapanese ? text.uppercased() : committedText)
+            hostInsert(shifted && !isJapanese ? text.uppercased() : committedText)
             // 記号モードの入力は全て変換対象: 直後に変換候補を帯に出す
             // (括弧は括弧組、それ以外は全角/半角ペアと関連記号)。
             if symbols, let variants = Self.symbolVariants(for: committedText, japanese: isJapanese) {
@@ -1645,14 +1750,16 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     /// 帯で選ばれた括弧へ、挿入済みの括弧を置き換える。
     private func applyBracketVariant(_ value: String) {
         bracketCandidates = []
-        editor.deleteBackward()
-        editor.insert(value)
+        hostDeleteBackward()
+        hostInsert(value)
         renderState(updateMarked: false)
     }
     /// フリック面からのかな入力。通常の insert() は「組成が空でかな入力」だと
     /// 直接挿入に落ちて変換が始まらないため、フリックでは組成を強制的に
     /// 始める。句読点だけは QWERTY と同じく、組成が空なら直接挿入する。
     private func insertFlick(_ text: String) {
+        keyInputSerial += 1
+        if deferIfAwaitingEnter({ [weak self] in self?.insertFlick(text) }) { return }
         syncHostChange()
         bracketCandidates = []
         guard isJapanese else { insert(text); return }
@@ -1667,6 +1774,8 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     /// 小書きの順に循環変換する (純正の循環仕様)。カーソルが組成末尾に
     /// あるときだけ対象にする (フリック入力中は通常末尾にある)。
     private func applyDakuten() {
+        keyInputSerial += 1
+        if deferIfAwaitingEnter({ [weak self] in self?.applyDakuten() }) { return }
         syncHostChange()
         guard isJapanese, !composition.isEmpty,
               composition.convertTargetCursorPosition == composition.convertTarget.count,
@@ -1699,8 +1808,15 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         let inputStamp = PerfProbe.stamp()
         revision += 1
         let requestRevision = revision, snapshot = composition
-        let contextSnapshot = committedContext
-        conversionReady = false; waitingSpaceCount = 0; selected = nil
+        // キャプチャ中のパネルはホストとは別の入力欄なので、ホストの文脈で
+        // 条件付けしない (バッチE §16(c))。
+        let contextSnapshot = isCapturing ? "" : committedContext.text
+        // 待ち中に溜まったスペースは捨てない (次の変換結果の選択に使う, バッチA §17)。
+        conversionReady = false; selected = nil
+        // 組成が空になった場合だけは適用先の変換が無いので、溜まったスペースは
+        // 文字として残す (通常はスペースが Backspace で先に消費されるため来ない)。
+        if snapshot.isEmpty, !pendingInput.isEmpty { flushPendingInputAsLiteral() }
+        beginConversionWait(revision: requestRevision, active: !snapshot.isEmpty)
         // 候補を毎打鍵でリセットすると候補欄が点滅して遅く見える。前回の候補を
         // 残したまま新しい変換結果を待つ。
         // 空のときの「基本候補で先埋め」もしない: 単語の打ち始めに [かな, カナ]
@@ -1753,14 +1869,85 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
             let candidatesChanged = newCandidates != self.candidates
             if candidatesChanged { self.candidates = newCandidates }
             self.conversionReady = true
-            self.selected = self.waitingSpaceCount > 0 && !self.candidates.isEmpty ? (self.waitingSpaceCount - 1) % self.candidates.count : nil
-            let hadWaitingSpace = self.waitingSpaceCount > 0
-            self.waitingSpaceCount = 0
-            // 候補が前回と同一なら候補欄の再描画は不要（体感の遅さ対策）。
-            if candidatesChanged || hadWaitingSpace { self.renderState() }
+            self.endConversionWait()
+            // 待ち中のスペース・Enter・積んだ打鍵をこの結果に適用する (バッチA §17)。
+            // 候補が前回と同一なら候補欄の再描画は省くが、有効/無効の見た目
+            // だけは必ず戻す (バッチA §14)。
+            self.applyPendingInput(candidatesChanged: candidatesChanged)
             self.updatePerfOverlay()
         }
     }
+    // MARK: 変換待ち中の入力と候補帯の見た目 (バッチA §14 / §17)
+
+    /// 変換待ちの開始。待ちが CandidateStripAvailability.dimDelay を超えて
+    /// 続いたときだけ候補帯を減光する (毎打鍵の数ms の待ちでは点滅させない)。
+    private func beginConversionWait(revision requestRevision: Int, active: Bool) {
+        candidateDimTask?.cancel()
+        candidateDimTask = nil
+        guard active else { conversionWaitStartedAt = nil; return }
+        // 連打中は最初の待ちの開始時刻を保つ (待ちが途切れず続いている間は経過を積む)。
+        if conversionWaitStartedAt == nil { conversionWaitStartedAt = ProcessInfo.processInfo.systemUptime }
+        let delay = CandidateStripAvailability.dimDelay
+        candidateDimTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            guard !Task.isCancelled, let self, self.revision == requestRevision, !self.conversionReady else { return }
+            self.applyCandidateAvailability()
+        }
+    }
+
+    private func endConversionWait() {
+        candidateDimTask?.cancel()
+        candidateDimTask = nil
+        conversionWaitStartedAt = nil
+    }
+
+    /// 候補キー・予測キーの有効/無効の見た目を現在の状態に合わせる。
+    /// タップの可否は各キーの onSelect の conversionReady ガードが決める
+    /// (見た目が有効でも待ち中のタップは確定しない = 従来の防御を維持)。
+    private func applyCandidateAvailability() {
+        let elapsed = conversionWaitStartedAt.map { ProcessInfo.processInfo.systemUptime - $0 } ?? 0
+        let waiting = isJapanese && isAwaitingConversion
+        let appearance = CandidateStripAvailability.appearance(conversionReady: !waiting, waitElapsed: elapsed)
+        // 括弧候補・英語補完は変換結果ではないので対象外 (常に有効)。
+        let candidateAppearance = bracketCandidates.isEmpty ? appearance
+            : CandidateStripAvailability.Appearance(enabled: true, alpha: 1)
+        for key in candidateKeys { apply(candidateAppearance, to: key) }
+        for key in predictionKeys { apply(appearance, to: key) }
+    }
+
+    private func apply(_ appearance: CandidateStripAvailability.Appearance, to key: CandidateKey) {
+        if key.isEnabled != appearance.enabled { key.isEnabled = appearance.enabled }
+        let alpha = CGFloat(appearance.alpha)
+        if key.alpha != alpha { key.alpha = alpha }
+    }
+
+    /// 変換結果が届いた (または英単語モードで候補が決まった) ときに、待ち中の
+    /// スペース・Enter・積んだ打鍵を適用する。
+    private func applyPendingInput(candidatesChanged: Bool) {
+        let (resolution, replay) = pendingInput.resolve(candidateCount: candidates.count)
+        selected = resolution.selected
+        if resolution.commit {
+            if let index = resolution.selected, candidates.indices.contains(index) {
+                commit(candidates[index], learn: shouldLearn(candidates[index]))
+            } else {
+                commitRaw(trailingLiteralSpaces: resolution.literalSpaces)
+            }
+        } else if candidatesChanged || resolution.selected != nil {
+            renderState()
+        }
+        applyCandidateAvailability()
+        // 遅延した確定の後に、その間の打鍵を到着順に再生する。
+        replay.forEach { $0() }
+    }
+
+    /// 安全弁: 待っていた変換結果を使わずに組成が確定・消滅する場合に、溜まった
+    /// スペースを半角スペースとして挿入し、積んだ打鍵を再生する。
+    private func flushPendingInputAsLiteral() {
+        let (spaces, replay) = pendingInput.flushAsLiteral()
+        if spaces > 0 { hostInsert(String(repeating: " ", count: spaces)) }
+        replay.forEach { $0() }
+    }
+
     /// composition の生のローマ字入力を復元する（英字候補の判定用）。
     private func rawRomaji(of composition: ComposingText) -> String {
         var result = ""
@@ -1819,7 +2006,10 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         englishExtraValues = [raw]
         conversionReady = true
         selected = nil
+        endConversionWait()
         renderState()
+        // 変換を待たずに候補が決まったので、待ち中の入力があればここで適用する。
+        if !pendingInput.isEmpty { applyPendingInput(candidatesChanged: false) }
     }
     /// 辞書パックの候補を候補列に差し込む (二段構成, build 88)。
     /// 上段 (本体の候補列) は build 86 までの構成そのまま: SNS は候補列の
@@ -2011,6 +2201,8 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
             }
         }
         renderPredictionStrip()
+        // 変換待ち中の候補帯の有効/無効の見た目 (バッチA §14)。
+        applyCandidateAvailability()
         // 組成・候補の有無が変わるたびにペーストボタンの表示も合わせる。
         updatePasteButton()
     }
@@ -2346,33 +2538,64 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         let typed = currentEnglishWord()
         guard !typed.isEmpty else { return }
         syncHostChange()
-        for _ in 0..<typed.count { editor.deleteBackward() }
-        editor.insert(applyingCase(of: typed, to: value) + " ")
+        for _ in 0..<typed.count { hostDeleteBackward() }
+        hostInsert(applyingCase(of: typed, to: value) + " ")
         pendingAutocorrectUndo = nil
         renderState()
     }
-    /// 確信できる場合だけ入力中単語を修正する。delimiter は確定に使った区切り文字（取り消し判定用）。
-    @discardableResult
-    private func autocorrectEnglishWord(delimiter: String) -> Bool {
-        guard !symbols, let lexicon = englishLexicon else { return false }
-        let typed = currentEnglishWord()
-        // メールアドレスやドメインの途中では直さない (icloud → cloud 誤爆対策)。
-        if let before = activeDocument.before,
-           EnglishLexicon.isAutocorrectSuppressed(documentBefore: before, currentWord: typed) { return false }
-        guard typed.count >= 3, typed.allSatisfy({ $0.isASCII && ($0.isLetter || $0 == "'") }),
-              let correction = lexicon.autocorrect(for: typed.lowercased()) else { return false }
-        for _ in 0..<typed.count { editor.deleteBackward() }
-        let fixed = applyingCase(of: typed, to: correction)
-        editor.insert(fixed)
-        pendingAutocorrectUndo = (original: typed, corrected: fixed, delimiter: delimiter)
-        return true
+    /// 区切り文字での自動修正の準備 (バッチA §9)。区切り文字を挿入する「前」の
+    /// 文書で対象語と抑制判定 (メールアドレス・ドメイン・URL の途中では直さない)
+    /// を決める。探索と置き換えは挿入の後 (scheduleAutocorrect)。
+    private func prepareAutocorrect(delimiter: String) -> EnglishLexicon.DeferredAutocorrect? {
+        guard !symbols, englishLexicon != nil else { return nil }
+        return EnglishLexicon.DeferredAutocorrect.prepare(
+            documentBefore: activeDocument.before, currentWord: currentEnglishWord(), delimiter: delimiter)
+    }
+    /// 空白 (スペース・改行) を打つ直前に、文書が「単語.」で終わっていれば
+    /// その単語の自動修正を準備する (バッチD §3 案A)。英字モードの通常面だけ。
+    private func prepareAutocorrectAfterPeriod(whitespace: String) -> EnglishLexicon.DeferredAutocorrect? {
+        guard !isJapanese, !symbols, composition.isEmpty, englishLexicon != nil else { return nil }
+        return EnglishLexicon.DeferredAutocorrect.prepareAfterPeriod(
+            documentBefore: activeDocument.before, whitespace: whitespace)
+    }
+    /// 修正先の探索をバックグラウンドで行い、見つかれば挿入済みの区切り文字の
+    /// 手前の語を置き換える。区切り文字の挿入・表示は探索を待たない。
+    /// 探索中に別の打鍵があった・文書が変わった場合は修正しない。
+    private func scheduleAutocorrect(_ request: EnglishLexicon.DeferredAutocorrect) {
+        guard let lexicon = englishLexicon else { return }
+        let serial = keyInputSerial
+        let lowered = request.original.lowercased()
+        Task { [weak self] in
+            // 探索 (距離2を含む) はメインスレッドの外で行う。
+            let correction = await Task.detached(priority: .userInitiated) {
+                lexicon.autocorrect(for: lowered)
+            }.value
+            guard let correction, let self else { return }
+            self.applyAutocorrect(request, correction: correction, serial: serial)
+        }
+    }
+    private func applyAutocorrect(_ request: EnglishLexicon.DeferredAutocorrect, correction: String, serial: Int) {
+        guard keyInputSerial == serial, !isJapanese, composition.isEmpty else { return }
+        let fixed = applyingCase(of: request.original, to: correction)
+        guard let edit = request.replacement(documentBefore: activeDocument.before, corrected: fixed) else { return }
+        for _ in 0..<edit.deleteCount { hostDeleteBackward() }
+        hostInsert(edit.insert)
+        // 取り消し (直後の Backspace) では区切り文字だけを消して元の綴りに戻す。
+        // 文末ピリオドの場合は "the. " → "teh." (ピリオドは残る)。
+        pendingAutocorrectUndo = (original: request.original + request.suffix,
+                                  corrected: fixed + request.suffix, delimiter: request.delimiter)
+        renderState()
     }
     private func englishSpace() {
         // スペースでは自動補正しない: 打った文字列をそのまま確定する。
         // 候補への置き換えは候補帯のタップでのみ行う（build 57〜）。
         pendingAutocorrectUndo = nil
-        editor.insert(" ")
+        // 直前が「単語.」(文末のピリオド) なら、ここでその単語を判定する
+        // (バッチD §3 案A)。空白の挿入は判定・探索を待たない。
+        let afterPeriod = prepareAutocorrectAfterPeriod(whitespace: " ")
+        hostInsert(" ")
         renderState()
+        if let afterPeriod { scheduleAutocorrect(afterPeriod) }
     }
     /// 自動修正直後のバックスペースは、修正前の単語に戻す（iOS 純正と同じ作法）。
     private func undoEnglishAutocorrectIfApplicable() -> Bool {
@@ -2380,8 +2603,8 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         pendingAutocorrectUndo = nil
         let suffix = undo.corrected + undo.delimiter
         guard let before = activeDocument.before, before.hasSuffix(suffix) else { return false }
-        for _ in 0..<suffix.count { editor.deleteBackward() }
-        editor.insert(undo.original)
+        for _ in 0..<suffix.count { hostDeleteBackward() }
+        hostInsert(undo.original)
         return true
     }
     private func space() {
@@ -2393,10 +2616,11 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         guard !composition.isEmpty else {
             // 日本語モードではスペースも全角（U+3000）にする。記号ページ表示中でも
             // 日本語モードなら全角。半角スペースは英字モード側の englishSpace() のみ。
-            if isJapanese { editor.insert("　") } else if symbols { editor.insert(" ") } else { englishSpace() }
+            if isJapanese { hostInsert("　") } else if symbols { hostInsert(" ") } else { englishSpace() }
             return
         }
-        guard conversionReady else { waitingSpaceCount += 1; return }
+        // 変換待ち中のスペースは数えて保持し、結果到着時に選択へ変える (バッチA §17)。
+        guard conversionReady else { pendingInput.addSpace(); return }
         guard !candidates.isEmpty else { return }
         selected = selected.map { ($0 + 1) % candidates.count } ?? 0
         revision += 1; conversionTask?.cancel()
@@ -2407,15 +2631,28 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         if let selected, candidates.indices.contains(selected) { commit(candidates[selected], learn: shouldLearn(candidates[selected])) }
         else { commitRaw() }
     }
-    private func commitRaw() {
+    /// 組成をかなのまま確定する。変換待ち中に溜まったスペースがあれば
+    /// (結果を使わずに確定する = 安全弁)、確定の後ろに半角スペースとして
+    /// 挿入し、積んだ打鍵を再生する (バッチA §17)。
+    /// - Parameter trailingLiteralSpaces: 結果到着時に候補が空だった場合の
+    ///   スペース数 (applyPendingInput から渡す。キューは既に空)。
+    private func commitRaw(trailingLiteralSpaces: Int = 0) {
         guard !composition.isEmpty else { return }
+        let (queuedSpaces, replay) = pendingInput.flushAsLiteral()
         var text = composition.convertTarget
         // 英単語モードの末尾 n は英字の一部 (「On」等) なので ん にしない。
         if !englishWordMode, text.hasSuffix("n") { text.removeLast(); text += "ん" }
         commit(text)
+        let spaces = queuedSpaces + trailingLiteralSpaces
+        if spaces > 0 { hostInsert(String(repeating: " ", count: spaces)) }
+        replay.forEach { $0() }
     }
     private func commit(_ text: String, learn: Bool = false) {
-        if learn {
+        // キャプチャ (登録パネル) 中の確定はパネルのバッファへの出力であり、
+        // 選択履歴・エンジン学習・ホストの文脈のいずれにも反映しない
+        // (バッチE §16(c))。出力そのものは変えない。
+        let effect = CommittedContext.commitEffect(learn: learn, capturing: isCapturing)
+        if effect.learn {
             // 確定した候補を (読み → 候補) で記録し、次回同じ読みでは
             // 候補列の先頭に並べる。読みは候補生成に使った
             // composition.convertTarget そのもの (確定で composition が
@@ -2427,24 +2664,37 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         editor.commit(text)
         resetComposition()
         // 確定したテキストを LM v3 の文脈として蓄積する (末尾 120 字まで)。
-        committedContext = String((committedContext + text).suffix(120))
+        if effect.appendToContext { committedContext.append(text) }
     }
     private func resetComposition() {
         revision += 1; conversionTask?.cancel()
         englishWordMode = false
         predictedCandidates = []
         composition = ComposingText(); candidates = []; selected = nil
-        conversionReady = false; waitingSpaceCount = 0
+        // 組成が破棄・確定される場面。キューの中身は呼び出し側 (commitRaw /
+        // applyPendingInput / syncHostChange) が先に取り出して処理済み。
+        conversionReady = false; pendingInput.discard(); endConversionWait()
         if isViewLoaded { renderState(updateMarked: false) }
     }
     private func backspace() {
+        keyInputSerial += 1
+        // Enter を遅延していて、その後の打鍵が既に積まれていれば順序を守って積む。
+        if pendingInput.isDeferringInput, !pendingInput.events.isEmpty {
+            pendingInput.enqueue { [weak self] in self?.backspace() }
+            return
+        }
         let hadBracketCandidates = !bracketCandidates.isEmpty
         bracketCandidates = []
         if composition.isEmpty {
             if undoEnglishAutocorrectIfApplicable() { renderState(); return }
-            editor.deleteBackward()
-            if !committedContext.isEmpty { committedContext.removeLast() }
+            hostDeleteBackward()
             if !isJapanese { renderState() }
+        }
+        else if pendingInput.spaceCount > 0 {
+            // 変換待ち中: 溜まったスペースを1つ消費する (組成には触れず、
+            // キューを捨てる scheduleConversion も呼ばない, バッチA §17)。
+            // スペースが尽きて Enter が遅延中なら、かなのまま確定する。
+            if pendingInput.backspace() == .consumedSpaceAndCommitRaw { commitRaw() }
         }
         else if selected != nil { selected = nil; renderState() }
         else {
@@ -2455,9 +2705,12 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         if hadBracketCandidates { renderState(updateMarked: false) }
     }
     private func moveCursor(_ offset: Int) {
+        keyInputSerial += 1
+        if deferIfAwaitingEnter({ [weak self] in self?.moveCursor(offset) }) { return }
         syncHostChange()
         // カーソルが動くと「直前テキスト = 追跡中の文脈」が崩れるので捨てる。
-        if composition.isEmpty { committedContext = ""; editor.move(offset) }
+        // キャプチャ中はパネルのバッファ内の移動なので、ホストの文脈は残す。
+        if composition.isEmpty { if !isCapturing { committedContext.reset() }; editor.move(offset) }
         else { selected = nil; _ = composition.moveCursorFromCursorPosition(count: offset); scheduleConversion() }
     }
     private func repeatDelete(_ gesture: UILongPressGestureRecognizer) {

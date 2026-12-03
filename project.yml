@@ -136,6 +136,11 @@ targets:
       - path: ShareExtension/PrivacyInfo.xcprivacy
         buildPhase: resources
       - path: Keyboard/ClipboardHistory.swift
+      # 試用終了後はクリップボード履歴へ保存しない判定 (バッチC §7)。
+      # PurchaseState.swift は Foundation と Security だけを使い、
+      # APPLICATION_EXTENSION_API_ONLY でもビルドできる。
+      - path: Keyboard/PurchaseState.swift
+      - path: Keyboard/SharedTextImport.swift
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: jp.onejpkey.NumberKey.ShareExtension

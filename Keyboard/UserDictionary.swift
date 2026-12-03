@@ -160,9 +160,21 @@ final class UserDictionaryStore {
     }
 
     // MARK: CRUD
+    //
+    // バッチB §5: 保存先はアプリとキーボード (別プロセス) が共有するため、
+    // メモリ上の entries は他方の変更を知らないことがある。すべての変更
+    // メソッドは変更の直前に reload し、検証 (重複・上限・よみ) もその最新の
+    // 一覧に対して行う。位置で受け取る update / remove / move は、位置を
+    // 「reload 前の一覧での位置」とみなして内容 (よみ＋表記) に読み替え、
+    // reload 後の一覧で同じ内容を探して適用する (エントリは重複しないので
+    // 内容で一意に決まる)。見つからなければ (別プロセスで削除・変更済み)
+    // 無音で失敗し、ずれた位置の別エントリには決して適用しない。
+    // 同時変更は後勝ちだが、後から保存する側は先の保存を reload で読んで
+    // いるので、片方の変更が丸ごと消えることはない。
 
     @discardableResult
     func add(reading: String, surface: String) -> Bool {
+        reload()
         guard Self.validationError(reading: reading, surface: surface, entries: entries) == nil
         else { return false }
         entries.append(UserDictionaryEntry(
@@ -172,9 +184,17 @@ final class UserDictionaryStore {
         return true
     }
 
+    /// 位置で指定する編集。位置は reload 前の一覧 (呼び出し側が見ていた一覧) での位置。
     @discardableResult
     func update(at index: Int, reading: String, surface: String) -> Bool {
-        guard entries.indices.contains(index),
+        guard entries.indices.contains(index) else { return false }
+        return update(entries[index], reading: reading, surface: surface)
+    }
+
+    /// 内容で指定する編集 (ストア内部用)。original が最新の一覧に無ければ false (何も書き換えない)。
+    private func update(_ original: UserDictionaryEntry, reading: String, surface: String) -> Bool {
+        reload()
+        guard let index = entries.firstIndex(of: original),
               Self.validationError(reading: reading, surface: surface,
                                    entries: entries, excludingIndex: index) == nil
         else { return false }
@@ -185,17 +205,38 @@ final class UserDictionaryStore {
         return true
     }
 
+    /// 位置で指定する削除。位置は reload 前の一覧での位置。
     func remove(at index: Int) {
         guard entries.indices.contains(index) else { return }
+        remove(entries[index])
+    }
+
+    /// 内容で指定する削除 (ストア内部用)。最新の一覧に無ければ何もしない。
+    private func remove(_ entry: UserDictionaryEntry) {
+        reload()
+        guard let index = entries.firstIndex(of: entry) else { return }
         entries.remove(at: index)
         persist()
     }
 
+    /// 位置で指定する並べ替え (移動元の要素を、移動先の要素の位置へ)。
+    /// 位置は reload 前の一覧での位置で、内容に読み替えて適用する。
     func move(from source: Int, to destination: Int) {
         guard entries.indices.contains(source), entries.indices.contains(destination),
               source != destination else { return }
-        let item = entries.remove(at: source)
-        entries.insert(item, at: destination)
+        move(entries[source], to: entries[destination])
+    }
+
+    /// 内容で指定する並べ替え: item を、最新の一覧で target が今ある位置へ
+    /// 移す (target は item の移動方向へ1つずれる)。どちらかが最新の一覧に
+    /// 無ければ何もしない (ストア内部用)。
+    private func move(_ item: UserDictionaryEntry, to target: UserDictionaryEntry) {
+        reload()
+        guard item != target,
+              let source = entries.firstIndex(of: item),
+              let destination = entries.firstIndex(of: target) else { return }
+        let moved = entries.remove(at: source)
+        entries.insert(moved, at: destination)
         persist()
     }
 

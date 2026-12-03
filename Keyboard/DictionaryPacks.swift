@@ -55,6 +55,18 @@ enum DictionaryPackID: String, CaseIterable {
 
     /// 初期状態で有効なのは、本人の日常用途である工業と、全員が日常的に使う SNS。
     var defaultEnabled: Bool { self == .industrial || self == .sns }
+
+    /// 英数字パターン (読みが ASCII だけの行) を含むパックか。英字入力の
+    /// パターン補完 (patternCompletions) はこれが true のパックだけを引き、
+    /// パターンを持たない日本語専用パックを英字の打鍵で読み込まない。
+    /// 同梱 TSV との一致は Tests/DictionaryPacksTests が検証する
+    /// (パックを再生成してパターンの有無が変わったらここを直すこと)。
+    var hasPatternEntries: Bool {
+        switch self {
+        case .industrial, .oshikatsuCommon, .socialGame, .anime: return true
+        case .sns, .company, .oshikatsuMale, .oshikatsuFemale: return false
+        }
+    }
 }
 
 struct DictionaryPackData {
@@ -203,20 +215,97 @@ final class DictionaryPackStore {
 
 // MARK: - 遅延ロードと候補の収集
 
-final class DictionaryPackLibrary {
-    private var cache: [DictionaryPackID: DictionaryPackData] = [:]
-    private let loader: (DictionaryPackID) -> DictionaryPackData
+/// 読み込みの方式。
+/// - synchronous: 未読込のパックは呼び出したスレッドでその場で読み込む
+///   (単体テスト・ベンチマーク用の従来挙動)。
+/// - background: 読み込みとパースは専用の直列キューで行い、候補の収集は
+///   読み込み済みのパックだけを使う (未読込のパックはその回は外すだけで、
+///   呼び出し側を待たせない)。キーボード拡張はこちらを使う (バッチA §1:
+///   打鍵経路 = メインスレッドでアニメパック 1.7MB をパースしない)。
+enum DictionaryPackLoading {
+    case synchronous
+    case background
+}
 
-    init(loader: @escaping (DictionaryPackID) -> DictionaryPackData = { DictionaryPackData.loadBundled($0) }) {
+final class DictionaryPackLibrary: @unchecked Sendable {
+    /// cache / requested は lock で守る (読み込みキューとメインスレッドの両方から触る)。
+    private let lock = NSLock()
+    private var cache: [DictionaryPackID: DictionaryPackData] = [:]
+    /// 読み込みを依頼済み (キュー投入済み) のパック。二重投入を防ぐ。
+    private var requested: Set<DictionaryPackID> = []
+    private let loader: (DictionaryPackID) -> DictionaryPackData
+    private let loading: DictionaryPackLoading
+    /// 直列キュー: 複数パックを同時にパースしてメモリを圧迫しないよう逐次読む。
+    private let loadQueue = DispatchQueue(label: "jp.onejpkey.NumberKey.dictionaryPacks", qos: .utility)
+
+    init(loading: DictionaryPackLoading = .synchronous,
+         loader: @escaping (DictionaryPackID) -> DictionaryPackData = { DictionaryPackData.loadBundled($0) }) {
+        self.loading = loading
         self.loader = loader
     }
 
     /// 有効なパックだけを、初回利用時に読み込む。OFF のパックには触れない。
+    /// background 方式では未読込なら読み込みを依頼して空を返す
+    /// (候補の収集側は availableData で「未読込」と「空のパック」を区別する)。
     func data(for id: DictionaryPackID) -> DictionaryPackData {
-        if let cached = cache[id] { return cached }
-        let loaded = loader(id)
-        cache[id] = loaded
-        return loaded
+        availableData(for: id) ?? DictionaryPackData()
+    }
+
+    /// 読み込み済みならそのデータ、未読込なら nil (background 方式では
+    /// 同時に読み込みを依頼する)。synchronous 方式では常にその場で読む。
+    /// 読み込みに失敗したパック (ファイル欠損・破損) はローダーが空の
+    /// データを返し、それをキャッシュするので再試行はしない。
+    func availableData(for id: DictionaryPackID) -> DictionaryPackData? {
+        lock.lock()
+        if let cached = cache[id] { lock.unlock(); return cached }
+        lock.unlock()
+        switch loading {
+        case .synchronous:
+            let loaded = loader(id)
+            lock.lock()
+            if let raced = cache[id] { lock.unlock(); return raced }
+            cache[id] = loaded
+            lock.unlock()
+            return loaded
+        case .background:
+            requestLoad(id)
+            return nil
+        }
+    }
+
+    /// 読み込み済みか (テスト・診断用)。
+    func isLoaded(_ id: DictionaryPackID) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return cache[id] != nil
+    }
+
+    /// 有効なパックの先読みを依頼する (キーボード表示完了後に呼ぶ)。
+    /// 有効なパックが無ければ何もしない。有料機能としての可否は呼び出し側が
+    /// 判定する (無効な間は呼ばない)。synchronous 方式でも呼び出し元を
+    /// 止めないよう、読み込みは常にキューで行う。
+    func prefetch(store: DictionaryPackStore) {
+        for id in DictionaryPackID.allCases where store.isEnabled(id) {
+            requestLoad(id)
+        }
+    }
+
+    /// 依頼済みの読み込みがすべて終わるまで待つ (テスト用。メインスレッドの
+    /// 本番経路からは呼ばないこと)。
+    func waitForPendingLoads() {
+        loadQueue.sync {}
+    }
+
+    private func requestLoad(_ id: DictionaryPackID) {
+        lock.lock()
+        guard cache[id] == nil, !requested.contains(id) else { lock.unlock(); return }
+        requested.insert(id)
+        lock.unlock()
+        loadQueue.async { [self] in
+            let loaded = loader(id)
+            lock.lock()
+            if cache[id] == nil { cache[id] = loaded }
+            lock.unlock()
+        }
     }
 
     /// 有効な全パックから、かな読みに完全一致する表記をパック順に集める。
@@ -224,7 +313,8 @@ final class DictionaryPackLibrary {
         guard !kana.isEmpty else { return [] }
         var result: [String] = []
         for id in DictionaryPackID.allCases where store.isEnabled(id) {
-            for surface in data(for: id).surfaces(forKana: kana) where !result.contains(surface) {
+            guard let pack = availableData(for: id) else { continue }
+            for surface in pack.surfaces(forKana: kana) where !result.contains(surface) {
                 result.append(surface)
             }
         }
@@ -235,7 +325,7 @@ final class DictionaryPackLibrary {
     /// SNS が OFF なら空 (データ自体にも触れない)。
     func pinnedSurfaces(forKana kana: String, store: DictionaryPackStore) -> [String] {
         guard !kana.isEmpty, store.isEnabled(.sns) else { return [] }
-        return data(for: .sns).surfaces(forKana: kana)
+        return availableData(for: .sns)?.surfaces(forKana: kana) ?? []
     }
 
     /// SNS 以外の有効なパックから、かな読みに完全一致する表記をパック順に
@@ -244,7 +334,8 @@ final class DictionaryPackLibrary {
         guard !kana.isEmpty else { return [] }
         var result: [String] = []
         for id in DictionaryPackID.allCases where id != .sns && store.isEnabled(id) {
-            for surface in data(for: id).surfaces(forKana: kana) where !result.contains(surface) {
+            guard let pack = availableData(for: id) else { continue }
+            for surface in pack.surfaces(forKana: kana) where !result.contains(surface) {
                 result.append(surface)
             }
         }
@@ -261,7 +352,8 @@ final class DictionaryPackLibrary {
         let exact = Set(appendedSurfaces(forKana: kana, store: store))
         var result: [String] = []
         for id in DictionaryPackID.allCases where id != .sns && store.isEnabled(id) {
-            for surface in data(for: id).prefixSurfaces(forPrefix: kana, limit: 10)
+            guard let pack = availableData(for: id) else { continue }
+            for surface in pack.prefixSurfaces(forPrefix: kana, limit: 10)
             where !exact.contains(surface) && !result.contains(surface) {
                 result.append(surface)
                 if result.count >= 10 { return result }
@@ -304,11 +396,16 @@ final class DictionaryPackLibrary {
         return result
     }
 
-    /// 有効な全パックから、英字入力へのパターン補完をパック順に集める。
+    /// 有効なパックのうち英数字パターンを持つものから、英字入力への
+    /// パターン補完をパック順に集める。パターンを持たないパックには
+    /// 触れない (ローダーを呼ばない)。background 方式では未読込のパックは
+    /// その回は外す。
     func patternCompletions(forTyped typed: String, store: DictionaryPackStore) -> [String] {
+        guard typed.count >= 2 else { return [] }
         var result: [String] = []
-        for id in DictionaryPackID.allCases where store.isEnabled(id) {
-            for surface in data(for: id).patternCompletions(forTyped: typed) where !result.contains(surface) {
+        for id in DictionaryPackID.allCases where id.hasPatternEntries && store.isEnabled(id) {
+            guard let pack = availableData(for: id) else { continue }
+            for surface in pack.patternCompletions(forTyped: typed) where !result.contains(surface) {
                 result.append(surface)
             }
         }

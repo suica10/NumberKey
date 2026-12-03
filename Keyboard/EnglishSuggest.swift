@@ -12,6 +12,8 @@ struct EnglishLexicon {
     let words: [String]
     let frequencies: [Int]
     private let frequencyMap: [String: Int]
+    /// 自動修正の距離2探索用の表 (makeDistance2Pool 参照)。
+    private let distance2Pool: [[Distance2Entry]]
 
     init(words unsortedWords: [String], frequencies unsortedFrequencies: [Int]) {
         let pairs = zip(unsortedWords, unsortedFrequencies).sorted { $0.0 < $1.0 }
@@ -21,6 +23,7 @@ struct EnglishLexicon {
         map.reserveCapacity(words.count)
         for (word, frequency) in pairs { map[word] = frequency }
         frequencyMap = map
+        distance2Pool = Self.makeDistance2Pool(words: words, frequencies: frequencies)
     }
 
     init?(data: Data) {
@@ -195,13 +198,95 @@ struct EnglishLexicon {
     /// 自動修正をかけてはいけない文脈か。メールアドレス・URL・ドット連結
     /// トークン（ドメイン、ファイル名等）の途中の単語は英単語として直して
     /// はいけない（実害: "rubbish@icloud" の後に "." を打つと icloud が
-    /// cloud に化け、メールアドレスが入力できなかった）。現在の単語より
-    /// 手前で、同じ空白区切りトークン内に "@" "." "/" のいずれかを含めば
-    /// 対象外とする。通常の文（単語の手前が空白か文頭）では抑制しない。
+    /// cloud に化け、メールアドレスが入力できなかった）。
+    /// 現在の単語を含むトークン（空白で区切られた1かたまり）内に "@" "." "/"
+    /// があれば抑制する。単語の手前が空白か文頭の場合は抑制しない
+    /// （直前の別の単語に "." 等があっても関係ない。バッチD §2: 以前は
+    /// split が空の部分列を捨てるため、"Hello. teh" で直前の単語 "Hello."
+    /// を見て誤って抑制していた）。空白にはタブ・改行も含む。
     static func isAutocorrectSuppressed(documentBefore: String, currentWord: String) -> Bool {
+        func hasMarker<S: StringProtocol>(_ text: S) -> Bool {
+            text.contains("@") || text.contains(".") || text.contains("/")
+        }
+        if hasMarker(currentWord) { return true }
         let beforeWord = documentBefore.dropLast(currentWord.count)
-        guard let tokenHead = beforeWord.split(whereSeparator: { $0.isWhitespace }).last else { return false }
+        // 単語の手前が文頭・空白なら、トークンの先頭部分は空 (抑制しない)。
+        guard let last = beforeWord.last, !last.isWhitespace else { return false }
+        let tokenHead = beforeWord.reversed().prefix { !$0.isWhitespace }
         return tokenHead.contains("@") || tokenHead.contains(".") || tokenHead.contains("/")
+    }
+
+    /// 区切り文字での自動修正の段取り (バッチA §9)。区切り文字は先に文書へ
+    /// 挿入し、修正先の探索はその後 (バックグラウンド) で行う。
+    /// 1. prepare: 区切り文字を挿入する「前」の文書で、対象語と抑制判定を
+    ///    確定させる (抑制判定の入力が挿入で変わらないように)。
+    /// 2. 区切り文字を挿入する (表示は探索を待たない)。
+    /// 3. replacement: 修正先が届いた時点の文書が「対象語＋区切り文字」で
+    ///    終わっている場合だけ置き換える。その間に別の打鍵があって文書が
+    ///    変わっていれば修正しない (誤った位置を書き換えない)。
+    ///
+    /// 「.」の扱い (バッチD §3, 案A): 「.」はドメイン・ファイル名の区切りでも
+    /// あるため、打った瞬間には直さない (icloud.com の icloud が cloud に化けない)。
+    /// 判定は次の空白 (スペース・改行) を打った時点で prepareAfterPeriod が行い、
+    /// トークンが「単語＋.」(文末のピリオド) のときだけ、その単語を直す。
+    /// トークン内に他の "@" "." "/" があれば (teh.example など) 直さない。
+    struct DeferredAutocorrect: Equatable {
+        /// 修正対象の単語。
+        let original: String
+        /// 単語と区切り文字の間にあって、置き換え後もそのまま残す文字列
+        /// (文末ピリオドを空白で確定する場合の "."。通常は空)。
+        var suffix: String = ""
+        /// 確定に使った区切り文字。
+        let delimiter: String
+
+        init(original: String, suffix: String = "", delimiter: String) {
+            self.original = original
+            self.suffix = suffix
+            self.delimiter = delimiter
+        }
+
+        /// 「.」は即時修正の対象にしない (prepareAfterPeriod で次の空白のときに判定する)。
+        static func triggersImmediately(_ delimiter: String) -> Bool {
+            delimiter.count == 1 && "?!,".contains(delimiter)
+        }
+
+        static func prepare(documentBefore: String?, currentWord: String, delimiter: String) -> DeferredAutocorrect? {
+            if let documentBefore,
+               EnglishLexicon.isAutocorrectSuppressed(documentBefore: documentBefore, currentWord: currentWord) {
+                return nil
+            }
+            guard currentWord.count >= 3,
+                  currentWord.allSatisfy({ $0.isASCII && ($0.isLetter || $0 == "'") }) else { return nil }
+            return DeferredAutocorrect(original: currentWord, delimiter: delimiter)
+        }
+
+        /// 空白 (whitespace) を打つ直前の文書が「…単語.」で終わるとき、その単語の
+        /// 修正の段取りを返す。単語の判定には「.」を除いたトークンを使うので、
+        /// "teh." は直り ("teh" の手前のトークン部分は空)、"teh.example." や
+        /// "icloud.com." はトークン内に "." が残るので直らない。
+        static func prepareAfterPeriod(documentBefore: String?, whitespace: String) -> DeferredAutocorrect? {
+            guard let documentBefore, documentBefore.hasSuffix(".") else { return nil }
+            let body = String(documentBefore.dropLast())
+            var word = ""
+            for character in body.reversed() {
+                guard character.isLetter || character == "'" else { break }
+                word.insert(character, at: word.startIndex)
+            }
+            guard !word.isEmpty,
+                  let base = prepare(documentBefore: body, currentWord: word, delimiter: whitespace) else { return nil }
+            return DeferredAutocorrect(original: base.original, suffix: ".", delimiter: whitespace)
+        }
+
+        /// 置き換え内容 (手前から消す文字数と、挿入する文字列)。適用できなければ nil。
+        func replacement(documentBefore: String?, corrected: String) -> (deleteCount: Int, insert: String)? {
+            let tail = suffix + delimiter
+            guard corrected != original, let documentBefore,
+                  documentBefore.hasSuffix(original + tail) else { return nil }
+            // 対象語の直前が英字なら、別の語の一部になっている (安全側で修正しない)。
+            let head = documentBefore.dropLast(original.count + tail.count)
+            if let last = head.last, last.isLetter || last == "'" { return nil }
+            return (original.count + tail.count, corrected + tail)
+        }
     }
 
     /// 区切り文字での確定時に置き換えてよい確信がある場合だけ修正先を返す（スペースでは使わない）。
@@ -211,12 +296,143 @@ struct EnglishLexicon {
         if let best = corrections(for: word, limit: 1).first, frequency(of: best) >= 50 {
             return best
         }
-        guard word.count <= 7 else { return nil }
+        guard word.count <= Self.distance2MaxWordLength else { return nil }
+        return distance2Correction(for: word)
+    }
+
+    // MARK: 距離2の探索 (バッチA §9)
+    //
+    // 旧実装は edits1(edits1(word)) の総当たりで、7文字の語では十万個規模の
+    // 文字列生成＋辞書照合になっていた。新実装は「頻度 120 以上の語」だけの
+    // 小さな表 (distance2Pool) を初期化時に作り、長さが ±2 以内の語について
+    // 文字の袋距離 (下界) で大半を落としてから、制限なし Damerau–Levenshtein
+    // 距離が 2 以下かを確かめる。
+    //
+    // 結果は旧実装と一致する: edits1 は 挿入・削除・置換・隣接転置 の1操作で、
+    // その2回合成で届く語は「同じ4操作の制限なし DL 距離が 2 以下」の語と
+    // 一致する (転置コスト1の2倍 ≥ 挿入+削除 のとき Lowrance–Wagner の DL は
+    // 操作グラフ上の最短距離)。edits1 が挿入・置換に使う文字は a–z と ' だけ
+    // なので、表もその文字だけから成る語に限る。同頻度の場合だけは旧実装が
+    // Set の列挙順 (非決定的) に依存していたので、辞書順で最小の語に固定した。
+
+    static let distance2MaxWordLength = 7
+    static let distance2MinFrequency = 120
+    private static let distance2Alphabet = 27  // a–z と '
+
+    /// 文字を 0..<27 の添字へ写す (a–z → 0–25, ' → 26)。対象外の文字は nil。
+    private static func alphabetIndex(_ scalar: Unicode.Scalar) -> UInt8? {
+        switch scalar.value {
+        case 0x61...0x7A: return UInt8(scalar.value - 0x61)
+        case 0x27: return 26
+        default: return nil
+        }
+    }
+
+    private static func alphabetIndices(_ word: String) -> [UInt8]? {
+        var result: [UInt8] = []
+        result.reserveCapacity(word.unicodeScalars.count)
+        for scalar in word.unicodeScalars {
+            guard let index = alphabetIndex(scalar) else { return nil }
+            result.append(index)
+        }
+        return result
+    }
+
+    struct Distance2Entry {
+        let word: String
+        let letters: [UInt8]
+        let frequency: Int
+    }
+
+    /// 頻度 120 以上・長さ 1〜9・a–z と ' だけの語を長さ別に持つ表。
+    /// 添字は語の長さ。語は辞書順 (words が辞書順のため)。
+    static func makeDistance2Pool(words: [String], frequencies: [Int]) -> [[Distance2Entry]] {
+        let maxLength = distance2MaxWordLength + 2
+        var pool = [[Distance2Entry]](repeating: [], count: maxLength + 1)
+        for (word, frequency) in zip(words, frequencies) where frequency >= distance2MinFrequency {
+            let length = word.unicodeScalars.count
+            guard length >= 1, length <= maxLength, let letters = alphabetIndices(word) else { continue }
+            pool[length].append(Distance2Entry(word: word, letters: letters, frequency: frequency))
+        }
+        return pool
+    }
+
+    /// 距離2以内で最も頻度の高い語 (頻度 120 以上)。同頻度は辞書順で最小。
+    func distance2Correction(for word: String) -> String? {
+        guard let typed = Self.alphabetIndices(word), !typed.isEmpty,
+              typed.count <= Self.distance2MaxWordLength else { return nil }
+        let length = typed.count
+        var typedCounts = [Int](repeating: 0, count: Self.distance2Alphabet)
+        for letter in typed { typedCounts[Int(letter)] += 1 }
+        var counts = typedCounts
+        var scratch = Self.DamerauScratch()
+        var best: Distance2Entry?
+        for candidateLength in max(1, length - 2)...min(distance2Pool.count - 1, length + 2) {
+            for entry in distance2Pool[candidateLength] {
+                if let current = best, entry.frequency <= current.frequency {
+                    // 同頻度なら辞書順で先の語を残す (表は辞書順だが長さ別なので比較が要る)。
+                    if entry.frequency < current.frequency || entry.word >= current.word { continue }
+                }
+                guard entry.letters != typed else { continue }
+                // 袋距離 (文字の過不足の大きい方) は DL 距離の下界。
+                for i in counts.indices { counts[i] = typedCounts[i] }
+                for letter in entry.letters { counts[Int(letter)] -= 1 }
+                var surplus = 0, deficit = 0
+                for value in counts { if value > 0 { surplus += value } else { deficit -= value } }
+                guard max(surplus, deficit) <= 2 else { continue }
+                guard scratch.distance(typed, entry.letters, alphabet: Self.distance2Alphabet) <= 2 else { continue }
+                best = entry
+            }
+        }
+        return best?.word
+    }
+
+    /// 制限なし Damerau–Levenshtein 距離 (Lowrance–Wagner)。作業領域を
+    /// 使い回して、候補ごとの配列確保を避ける。
+    struct DamerauScratch {
+        private var table: [Int] = []
+        private var lastRow: [Int] = []
+
+        mutating func distance(_ a: [UInt8], _ b: [UInt8], alphabet: Int) -> Int {
+            let n = a.count, m = b.count
+            let width = m + 2
+            let infinity = n + m
+            if table.count < (n + 2) * width { table = [Int](repeating: 0, count: (n + 2) * width) }
+            if lastRow.count < alphabet { lastRow = [Int](repeating: 0, count: alphabet) }
+            for i in 0..<alphabet { lastRow[i] = 0 }
+            table[0] = infinity
+            for i in 0...n { table[(i + 1) * width] = infinity; table[(i + 1) * width + 1] = i }
+            for j in 0...m { table[j + 1] = infinity; table[width + j + 1] = j }
+            if n == 0 { return m }
+            if m == 0 { return n }
+            for i in 1...n {
+                var lastMatchColumn = 0
+                for j in 1...m {
+                    let i1 = lastRow[Int(b[j - 1])]
+                    let j1 = lastMatchColumn
+                    let cost: Int
+                    if a[i - 1] == b[j - 1] { cost = 0; lastMatchColumn = j } else { cost = 1 }
+                    let substitution = table[i * width + j] + cost
+                    let insertion = table[(i + 1) * width + j] + 1
+                    let deletion = table[i * width + j + 1] + 1
+                    let transposition = table[i1 * width + j1] + (i - i1 - 1) + 1 + (j - j1 - 1)
+                    table[(i + 1) * width + j + 1] = min(substitution, insertion, deletion, transposition)
+                }
+                lastRow[Int(a[i - 1])] = i
+            }
+            return table[(n + 1) * width + m + 1]
+        }
+    }
+
+    /// 旧実装 (edits1 の2回合成の総当たり)。結果の一致を検証するテスト専用。
+    func bruteForceDistance2Correction(for word: String) -> String? {
         var best: (String, Int)?
         for middle in Self.edits1(word) {
             for candidate in Self.edits1(middle) where candidate != word {
-                guard let frequency = frequencyMap[candidate], frequency >= 120 else { continue }
-                if best == nil || frequency > best!.1 { best = (candidate, frequency) }
+                guard let frequency = frequencyMap[candidate], frequency >= Self.distance2MinFrequency else { continue }
+                if best == nil || frequency > best!.1 || (frequency == best!.1 && candidate < best!.0) {
+                    best = (candidate, frequency)
+                }
             }
         }
         return best?.0

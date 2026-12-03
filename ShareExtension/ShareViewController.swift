@@ -81,18 +81,14 @@ final class ShareViewController: UIViewController {
         }
         group.notify(queue: .main) { [weak self] in
             guard let self else { return }
-            // ClipboardHistoryStore.record と同じ条件で保存できるものだけ数える
-            let valid = texts.filter {
-                !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    && $0.count <= ClipboardHistoryStore.maxLength
-            }
-            guard !valid.isEmpty else {
-                self.statusLabel.text = "保存できるテキストがありませんでした"
-                return
-            }
-            let store = ClipboardHistoryStore()
-            for text in valid { store.record(text) }
-            self.statusLabel.text = "クリップボード履歴に保存しました"
+            // クリップボード履歴は有料機能。キーボード側の captureClipboard() と
+            // 同じ判定で、試用終了後は保存しない (読み取り失敗は試用扱いで保存
+            // する = フェイルオープン)。判断と文言は SharedTextImport (バッチC §7)。
+            let outcome = SharedTextImport.importTexts(
+                texts, premiumEnabled: PurchaseGate.premiumFeaturesEnabled(),
+                makeStore: { ClipboardHistoryStore() })
+            self.statusLabel.text = SharedTextImport.message(for: outcome)
+            guard SharedTextImport.closesAutomatically(outcome) else { return }
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
                 self?.complete()
             }
