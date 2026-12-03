@@ -400,6 +400,8 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
             self.canvas.updateShift(true, caps: true)
         }
         canvas.onDeleteHold = { [weak self] in self?.repeatDelete($0) }
+        // 英字面の文字キー上の左右スワイプでカーソルを動かす (文字単位)。
+        canvas.onCursorMove = { [weak self] in self?.moveCursor($0) }
         canvas.configureGlobe = { [weak self] button in
             guard let self else { return }
             button.addAction(UIAction { [weak self] _ in

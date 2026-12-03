@@ -18,7 +18,7 @@ let package = Package(
             name: "PhraseStore",
             path: "Keyboard",
             exclude: ["BufferDocument.swift", "ConversionService.swift", "KeyboardCanvas.swift", "KeyboardViewController.swift", "Info.plist", "NumberKeyKeyboard.entitlements", "PrivacyInfo.xcprivacy"],
-            sources: ["PhraseStore.swift", "ClipboardHistory.swift", "EnglishSuggest.swift", "EnglishWordMode.swift", "EmojiData.swift", "DictionaryPacks.swift", "UserDictionary.swift", "PurchaseState.swift", "KeyboardSettings.swift", "KeyboardAppearance.swift", "FlickPopupGeometry.swift", "PasteText.swift", "PendingConversionInput.swift", "SharedTextImport.swift", "CommittedContext.swift", "MarkedTextSession.swift", "PerfProbe.swift"]
+            sources: ["PhraseStore.swift", "ClipboardHistory.swift", "EnglishSuggest.swift", "EnglishWordMode.swift", "EmojiData.swift", "DictionaryPacks.swift", "UserDictionary.swift", "PurchaseState.swift", "KeyboardSettings.swift", "KeyboardAppearance.swift", "FlickPopupGeometry.swift", "PasteText.swift", "PendingConversionInput.swift", "SharedTextImport.swift", "CommittedContext.swift", "MarkedTextSession.swift", "PerfProbe.swift", "SwipeGestures.swift"]
         ),
         .testTarget(
             name: "ConversionTests",
