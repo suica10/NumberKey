@@ -24,7 +24,12 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     private lazy var editor = MarkedTextSession { [unowned self] in
         self.documentOverride ?? ProxyDocument(self.textDocumentProxy)
     }
-    private let service = ConversionService()
+    /// 変換サービスはプロセスで1つ (バッチF §10 案A)。VC が作り直されても
+    /// 変換器・学習状態・ウォームアップを作り直さない。
+    private let service = ConversionService.shared
+    /// 現在の候補に対応する学習対象。確定時に service.learn(_:from:) へ
+    /// 値で渡す (バッチF §21 案A)。組成のリセットで空に戻す。
+    private var learningTargets = LearningTargets.empty
     private var composition = ComposingText()
     /// LM v3 の文脈条件付け用に、このキーボード自身がホストへ書き込んだ
     /// テキストを追跡する (ホストの documentContext を打鍵ごとに読み直す往復を
@@ -198,8 +203,11 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     private let dictionaryStore = DictionaryPackStore()
     /// 辞書パックの読み込み・パースは専用キューで行う (バッチA §1)。
     /// 候補統合は読み込み済みのパックだけを使い、打鍵経路を待たせない。
-    private let dictionaryLibrary = DictionaryPackLibrary(loading: .background)
-    private let selectionHistory = SelectionHistoryStore()
+    /// キャッシュはプロセス共有で、OFF・試用終了・メモリ警告で解放する (バッチF §11)。
+    private let dictionaryLibrary = DictionaryPackLibrary.shared
+    /// 選択履歴。保存は専用の直列キューで行い、確定 (文字の出力) を待たせない
+    /// (バッチF §19)。キーボードを閉じるときに flush する。
+    private let selectionHistory = SelectionHistoryStore(asynchronousSave: true)
     private var packExtraValues: Set<String> = []
     /// ユーザー辞書 (無料機能)。ストアは App Group 共有で、ホストアプリの
     /// 編集とキーボード内登録の両方がここへ書く。索引 (packData) は
@@ -656,6 +664,15 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         // 次回表示時 (別フィールド・別アプリかもしれない) に前回の文脈を
         // 持ち越さない (バッチE §4)。
         committedContext.reset()
+        // 確定→閉じる流れで選択履歴の記録を残すため、保存待ちを書き切る (バッチF §19)。
+        selectionHistory.flush()
+    }
+    /// メモリ警告: 今すぐ必要でない辞書パックのデータを捨てる (バッチF §11)。
+    /// 有料機能が使えない間はすべて、使える間は OFF のパックを捨てる。
+    /// 捨てたパックは次に必要になったとき遅延読み込みで読み直す。
+    override func didReceiveMemoryWarning() {
+        super.didReceiveMemoryWarning()
+        dictionaryLibrary.evict(keeping: premiumFeaturesEnabled ? dictionaryStore.enabledPacks() : [])
     }
     /// レイアウト寸法の一括計算結果。要求高さ・候補バーのフレーム・
     /// キャンバスの原点はすべてこの1回の計算から決める。
@@ -853,12 +870,12 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
 
     override func textDidChange(_ textInput: UITextInput?) {
         super.textDidChange(textInput)
-        syncHostChange()
+        syncHostChange(fromNotification: true)
         validateContextAgainstHost()
     }
     override func selectionDidChange(_ textInput: UITextInput?) {
         super.selectionDidChange(textInput)
-        syncHostChange()
+        syncHostChange(fromNotification: true)
         validateContextAgainstHost()
     }
     /// ホスト側の変化の通知で、組成 (マーク付きテキスト) が無い状態の
@@ -894,8 +911,11 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         editor.deleteBackward()
         committedContext.deleteBackward(capturing: isCapturing)
     }
-    private func syncHostChange() {
-        guard editor.hostDidChange() else { return }
+    /// - Parameter fromNotification: textDidChange / selectionDidChange から
+    ///   呼ぶときは true。打鍵の冒頭 (false) では、通知が届くホストなら
+    ///   通知の後でだけ documentContext を読む (バッチF §15)。
+    private func syncHostChange(fromNotification: Bool = false) {
+        guard editor.hostDidChange(fromNotification: fromNotification) else { return }
         // キャプチャ中の editor はパネルのバッファを見ているので、その変化は
         // ホストの文脈とは無関係 (ホスト側は validateContextAgainstHost が見る)。
         if !isCapturing { committedContext.reset() }
@@ -1828,6 +1848,9 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         PerfProbe.shared.record("input", since: inputStamp)
         guard !snapshot.isEmpty else { return }
         let service = service
+        // サービスはプロセス共有なので、世代はプロセス共有の連番で発行する
+        // (VC の revision は作り直しで 0 に戻るため, バッチF §10)。
+        let generation = ConversionGeneration.shared.next()
         conversionTask = Task { [weak self] in
             // 打鍵の束をまとめるための短い待ち。長くするとその分だけ候補の
             // 出現が遅れるので最小限にし、古い変換の実行自体はサービス側の
@@ -1840,10 +1863,11 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
             }
             // 世代遅れでスキップされたら nil。状態は新しいタスクが持つので触らない。
             let awaitStamp = PerfProbe.stamp()
-            let serviceResult = await service.candidates(for: snapshot, generation: requestRevision, context: contextSnapshot)
-            guard let result = serviceResult else {
+            let serviceResult = await service.conversion(for: snapshot, generation: generation, context: contextSnapshot)
+            guard let serviceResult else {
                 return
             }
+            let (result, learning) = serviceResult
             PerfProbe.shared.record("await", since: awaitStamp)
             guard !Task.isCancelled, let self else {
                 return
@@ -1868,6 +1892,8 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
             let newCandidates = Array(withHistory.prefix(30))
             let candidatesChanged = newCandidates != self.candidates
             if candidatesChanged { self.candidates = newCandidates }
+            // 確定時に learn へ値で渡す学習対象 (バッチF §21)。
+            self.learningTargets = learning
             self.conversionReady = true
             self.endConversionWait()
             // 待ち中のスペース・Enter・積んだ打鍵をこの結果に適用する (バッチA §17)。
@@ -2027,17 +2053,21 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     private func insertPackExtras(_ list: [String], kana: String) -> [String] {
         guard isJapanese else { packExtraValues = []; predictedCandidates = []; return list }
         // 辞書パックは有料機能。無効な間は、ON/OFF の設定自体はそのままに
-        // 適用だけを止める（購入すれば設定どおりに即戻る）。
-        guard premiumFeaturesEnabled else { packExtraValues = []; predictedCandidates = []; return list }
-        let pinned = dictionaryLibrary.pinnedSurfaces(forKana: kana, store: dictionaryStore)
-        let appended = dictionaryLibrary.appendedSurfaces(forKana: kana, store: dictionaryStore)
-        let predicted = kana.count >= 3
-            ? dictionaryLibrary.predictedSurfaces(forKana: kana, store: dictionaryStore)
-            : []
-        predictedCandidates = predicted
-        packExtraValues = Set(pinned + appended + predicted)
+        // 適用だけを止める（購入すれば設定どおりに即戻る）。使えない間は
+        // パース済みデータも捨てる (バッチF §11。設定は消さない)。
+        guard premiumFeaturesEnabled else {
+            dictionaryLibrary.evict(keeping: [])
+            packExtraValues = []; predictedCandidates = []; return list
+        }
+        // 有効集合は変換1回につき1回だけ取得し、収集すべてで使い回す (§8-2)。
+        // OFF にされたパックのデータはここで解放する (§11)。
+        let enabled = dictionaryStore.enabledPacks()
+        dictionaryLibrary.evict(keeping: enabled)
+        let extras = dictionaryLibrary.extras(forKana: kana, enabled: enabled)
+        predictedCandidates = extras.predicted
+        packExtraValues = Set(extras.pinned + extras.appended + extras.predicted)
         return DictionaryPackLibrary.mergingPacks(
-            into: list, pinned: pinned, appended: appended)
+            into: list, pinned: extras.pinned, appended: extras.appended)
     }
     /// ユーザー辞書の候補を候補列へ差し込む。無料機能なので購入状態に
     /// 関係なく常に適用する (insertPackExtras の有料ゲートの外)。
@@ -2045,12 +2075,13 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     /// 前で、変換・リランクの後段の統合なので並び替えでは動かない
     /// (この後段で選択履歴だけが最終段として勝ち得るのは SNS と同じ)。
     /// 前方一致の予測は下段の予測帯で、パック予測より前に並べる。
-    /// 索引はストアの読み直し (App Group 共有) のうえ、エントリが
-    /// 変わったときだけ組み直す。読み直し自体は変換完了のたびで、
-    /// 打鍵の経路には載せない。
+    /// ストアの読み直し (App Group 共有の JSON デコード＋正規化) は、変更
+    /// トークンが変わったときだけ行う (バッチF §8。変換完了のたびに
+    /// 走らせると、その分だけ次の打鍵の処理を待たせるため)。索引は従来
+    /// どおり、エントリが変わったときだけ組み直す。
     private func insertUserDictExtras(_ list: [String], kana: String) -> [String] {
         guard isJapanese else { userDictExtraValues = []; return list }
-        userDictionaryStore.reload()
+        userDictionaryStore.reloadIfChanged()
         if userDictionaryStore.entries != userDictionarySnapshot {
             userDictionarySnapshot = userDictionaryStore.entries
             userDictionaryData = userDictionaryStore.packData()
@@ -2652,16 +2683,22 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         // 選択履歴・エンジン学習・ホストの文脈のいずれにも反映しない
         // (バッチE §16(c))。出力そのものは変えない。
         let effect = CommittedContext.commitEffect(learn: learn, capturing: isCapturing)
+        // 記録・学習に使う値は、確定で composition・候補がリセットされる前に取る。
+        let reading = composition.convertTarget
+        let targets = learningTargets
+        // 文字の出力を先に行う (バッチF §19: 選択履歴の保存を待たせない)。
+        editor.commit(text)
         if effect.learn {
             // 確定した候補を (読み → 候補) で記録し、次回同じ読みでは
             // 候補列の先頭に並べる。読みは候補生成に使った
-            // composition.convertTarget そのもの (確定で composition が
-            // リセットされる前に取る)。英字そのまま候補と辞書パック
+            // composition.convertTarget そのもの。英字そのまま候補と辞書パック
             // 候補は learn=false で来るため記録されない (shouldLearn 参照)。
-            selectionHistory.record(reading: composition.convertTarget, choice: text)
-            Task { await service.learn(text) }
+            // 記録はメモリ上の一覧へ即時に反映し、保存は直列キューで行う。
+            selectionHistory.record(reading: reading, choice: text)
+            // 学習対象は値で渡す (次の打鍵の変換が先に走っても失われない, §21)。
+            let service = service
+            Task { await service.learn(text, from: targets) }
         }
-        editor.commit(text)
         resetComposition()
         // 確定したテキストを LM v3 の文脈として蓄積する (末尾 120 字まで)。
         if effect.appendToContext { committedContext.append(text) }
@@ -2671,6 +2708,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         englishWordMode = false
         predictedCandidates = []
         composition = ComposingText(); candidates = []; selected = nil
+        learningTargets = .empty
         // 組成が破棄・確定される場面。キューの中身は呼び出し側 (commitRaw /
         // applyPendingInput / syncHostChange) が先に取り出して処理済み。
         conversionReady = false; pendingInput.discard(); endConversionWait()

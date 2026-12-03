@@ -96,11 +96,15 @@ enum PurchaseFlags {
     static let appGroupIdentifier = "group.jp.onejpkey.NumberKey"
     static let unlockedKey = "purchase.unlocked.v1"
 
+    /// App Group の UserDefaults (プロセスで1つを使い回す, バッチF §12)。
+    /// 値はアクセスのたびに読むので、アプリ側の購入はすぐ反映される。
+    static let sharedDefaults = UserDefaults(suiteName: appGroupIdentifier)
+
     static var isUnlocked: Bool {
-        UserDefaults(suiteName: appGroupIdentifier)?.bool(forKey: unlockedKey) ?? false
+        sharedDefaults?.bool(forKey: unlockedKey) ?? false
     }
     static func setUnlocked(_ value: Bool) {
-        setUnlocked(value, in: UserDefaults(suiteName: appGroupIdentifier))
+        setUnlocked(value, in: sharedDefaults)
     }
     /// 書き込み先を指定する版 (単体テスト用。本番は上の App Group 版を使う)。
     static func setUnlocked(_ value: Bool, in defaults: UserDefaults?) {
@@ -115,7 +119,7 @@ enum PurchaseFlags {
         setUnlocked(value, in: defaults)
     }
     static func apply(_ decision: EntitlementLogic.Decision) {
-        apply(decision, in: UserDefaults(suiteName: appGroupIdentifier))
+        apply(decision, in: sharedDefaults)
     }
 }
 
@@ -164,22 +168,67 @@ enum EntitlementLogic {
     }
 }
 
+/// トライアル開始日時の Keychain 読み取りを使い回すキャッシュ (バッチF §12)。
+/// 開始日時は一度記録されたら変わらない (recordStartIfNeeded は上書きしない)
+/// ので、読めた値はプロセスの間そのまま使う。読めなかった (未記録・読み取り
+/// 失敗) 場合は覚えず、次回の評価で読み直す (フェイルオープンのまま、記録・
+/// 復旧を後から拾える)。購入状態は Keychain ではなく PurchaseFlags
+/// (UserDefaults) で毎回読むため、アプリ側での購入・復元の反映は従来どおり。
+final class TrialStartCache: @unchecked Sendable {
+    static let shared = TrialStartCache(read: TrialStartStore.read,
+                                        recordStart: TrialStartStore.recordStartIfNeeded)
+    private let lock = NSLock()
+    private var cached: Date?
+    private let readStore: () -> Date?
+    private let recordStore: (Date) -> Bool
+    /// Keychain を実際に読んだ回数 (テスト用)。
+    private(set) var readCount = 0
+
+    init(read: @escaping () -> Date?, recordStart: @escaping (Date) -> Bool) {
+        readStore = read
+        recordStore = recordStart
+    }
+
+    /// 開始日時。覚えていなければ Keychain を1回読む。
+    func value() -> Date? {
+        lock.lock(); defer { lock.unlock() }
+        if let cached { return cached }
+        readCount += 1
+        cached = readStore()
+        return cached
+    }
+
+    /// 未記録なら開始日時を記録する。書いた日時は覚えない: 記録関数は
+    /// 「既存の記録があった」場合も成功を返すため、now を覚えると実際より
+    /// 遅い開始日時を使ってしまう。次回の value() で実際の値を1回読む。
+    @discardableResult
+    func recordStartIfNeeded(now: Date) -> Bool {
+        recordStore(now)
+    }
+}
+
 /// アプリ/拡張の両方から使う評価ファサード。
 enum PurchaseGate {
-    /// 読み取り専用の評価。
-    static func currentState(now: Date = Date()) -> PurchaseState {
-        PurchaseLogic.evaluate(trialStart: TrialStartStore.read(),
-                               unlocked: PurchaseFlags.isUnlocked, now: now)
+    /// 読み取り専用の評価。購入済みなら Keychain は読まない。
+    static func currentState(now: Date = Date(), trialStart: TrialStartCache = .shared) -> PurchaseState {
+        let unlocked = PurchaseFlags.isUnlocked
+        if unlocked { return .unlocked }
+        return PurchaseLogic.evaluate(trialStart: trialStart.value(), unlocked: false, now: now)
     }
 
     /// 表示時に呼ぶ評価。トライアル開始が未記録なら、ここで記録して時計を進め始める。
     /// 記録に失敗しても trial として返す（フェイルオープン）。
-    static func evaluateForDisplay(now: Date = Date()) -> PurchaseState {
-        if !PurchaseFlags.isUnlocked, TrialStartStore.read() == nil {
-            TrialStartStore.recordStartIfNeeded(now: now)
+    /// Keychain の読み取りは1回の評価につき最大1回で、読めた開始日時は
+    /// 以後の評価で使い回す (viewDidLoad と viewWillAppear の両方から呼ばれても
+    /// 読み取りは増えない, バッチF §12)。
+    static func evaluateForDisplay(now: Date = Date(), unlocked: Bool = PurchaseFlags.isUnlocked,
+                                   trialStart: TrialStartCache = .shared) -> PurchaseState {
+        if unlocked { return .unlocked }
+        guard let start = trialStart.value() else {
+            trialStart.recordStartIfNeeded(now: now)
             return .trial(daysLeft: PurchaseLogic.fullTrialDays)
         }
-        return currentState(now: now)
+        return PurchaseLogic.evaluate(trialStart: start, unlocked: false, now: now)
     }
 
     /// 有料機能（定型文・クリップボード履歴・辞書パック）が使えるか（読み取り専用）。

@@ -27,7 +27,10 @@ final class RerankScorer: @unchecked Sendable {
     private let charToID: [UInt32: Int]
     private let bosID = 1, eosID = 2, unkID = 3
     // テンソルは mmap した Data の中へのポインタで保持する (コピーしない)。
-    private let data: Data
+    // NSData の bytes は、その NSData が生きている間有効なポインタとして
+    // 文書化されている (Data.withUnsafeBytes のポインタをクロージャの外へ
+    // 持ち出すのは未定義動作, バッチF §20)。mmap はそのまま効く。
+    private let data: NSData
     private let emb: UnsafePointer<Float>
     private let wih0: UnsafePointer<Float>, whh0: UnsafePointer<Float>
     private let bih0: UnsafePointer<Float>, bhh0: UnsafePointer<Float>
@@ -49,13 +52,11 @@ final class RerankScorer: @unchecked Sendable {
             if scalars.count == 1, let scalar = scalars.first { map[scalar.value] = index }
         }
         charToID = map
-        let loaded = try Data(contentsOf: weightsURL, options: [.mappedIfSafe])
+        let loaded = try NSData(contentsOf: weightsURL, options: [.mappedIfSafe])
         data = loaded
         // ポインタはローカル変数だけから作る (init 中に self へ触れるクロージャを
         // 挟むと definite-initialization チェックに落ちるため)。
-        let base = loaded.withUnsafeBytes { raw in
-            raw.baseAddress!.assumingMemoryBound(to: Float.self)
-        }
+        let base = loaded.bytes.assumingMemoryBound(to: Float.self)
         func pointer(_ name: String) throws -> UnsafePointer<Float> {
             guard let entry = manifest[name], entry.count == 2 else {
                 throw NSError(domain: "RerankScorer", code: 2)
@@ -143,7 +144,10 @@ final class RerankScorer: @unchecked Sendable {
                 gruStep(x: xp.baseAddress!, inDim: embDim, h: &h1, wih: wih0, whh: whh0, bih: bih0, bhh: bhh0, active: active)
             }
             // layer 1: 入力は h1
-            gruStep(x: h1.withUnsafeBufferPointer { $0.baseAddress! }, inDim: H, h: &h2, wih: wih1, whh: whh1, bih: bih1, bhh: bhh1, active: active)
+            // ポインタはクロージャの中でだけ使う (外へ持ち出すと未定義動作, バッチF §20)。
+            h1.withUnsafeBufferPointer { hb in
+                gruStep(x: hb.baseAddress!, inDim: H, h: &h2, wih: wih1, whh: whh1, bih: bih1, bhh: bhh1, active: active)
+            }
             // head: logits → 目標文字の log-prob を加算
             h2.withUnsafeBufferPointer { hb in
                 gemm(hb.baseAddress!, Int32(H), wout, Int32(H), &logits, Int32(vocabSize), rows: Int32(n), cols: Int32(vocabSize), inner: Int32(H))

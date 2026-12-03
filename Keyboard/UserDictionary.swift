@@ -8,9 +8,9 @@ import Foundation
 //
 // 設計:
 // - 保存先は辞書パック設定・選択履歴と同じ App Group の共有 UserDefaults。
-//   ホストアプリで編集し、キーボードは変換のたびに読み直す
-//   (DictionaryPackStore.isEnabled と同じ「共有先をその場で読む」流儀で、
-//   アプリ側の編集が次にキーボードを開いたときではなく即座に効く)。
+//   ホストアプリで編集し、キーボードは変換のたびに変更トークンを確かめ、
+//   変わっていたときだけ読み直す (バッチF §8。アプリ側の編集が次に
+//   キーボードを開いたときではなく即座に効く点は従来どおり)。
 // - 変換への組み込みは辞書パックの索引 (DictionaryPackData) をそのまま
 //   使う。登録内容を TSV にして parse へ渡すだけなので、完全一致の
 //   引き方も前方一致の予測も、パックと同一の検証済みコードで動く。
@@ -58,13 +58,33 @@ final class UserDictionaryStore {
         }
     }
 
+    /// 変更トークン (バッチF §8)。保存のたびに新しい UUID を「本体の後に」
+    /// 書く。読む側は「トークン → 本体」の順に読み、トークンが前回と同じなら
+    /// デコード・正規化を省く (SelectionHistoryStore と同じ規則)。
+    static let tokenKey = "userDictionary.entries.v1.token"
+    private var loadedToken: String?
+    /// JSON デコード＋正規化を行った回数 (テスト用)。
+    private(set) var loadCount = 0
+
     init(defaults: UserDefaults) {
         self.defaults = defaults
+        reload()
+    }
+
+    /// 無条件に読み直す (CRUD の直前・パネル表示時など、従来どおりの経路)。
+    func reload() {
+        loadedToken = defaults.string(forKey: Self.tokenKey)
+        loadCount += 1
         entries = Self.load(from: defaults)
     }
 
-    func reload() {
-        entries = Self.load(from: defaults)
+    /// 変更トークンが前回の読み込みから変わっているときだけ読み直す
+    /// (変換完了ごとの経路用, バッチF §8)。読み直したら true。
+    @discardableResult
+    func reloadIfChanged() -> Bool {
+        guard defaults.string(forKey: Self.tokenKey) != loadedToken else { return false }
+        reload()
+        return true
     }
 
     private static func load(from defaults: UserDefaults) -> [UserDictionaryEntry] {
@@ -78,12 +98,14 @@ final class UserDictionaryStore {
     /// 読み込み時に落とし、登録順は保持する。
     private static func sanitized(_ raw: [UserDictionaryEntry]) -> [UserDictionaryEntry] {
         var result: [UserDictionaryEntry] = []
+        // 重複判定は Set で行う (線形照合だと最大500件で O(n²), バッチF §8)。
+        var seen = Set<String>()
         for entry in raw {
             let normalized = UserDictionaryEntry(
                 reading: normalizedReading(entry.reading),
                 surface: normalizedSurface(entry.surface))
             guard isValidReading(normalized.reading), isValidSurface(normalized.surface),
-                  !result.contains(normalized) else { continue }
+                  seen.insert(normalized.reading + "\t" + normalized.surface).inserted else { continue }
             result.append(normalized)
             if result.count >= maxEntries { break }
         }
@@ -93,6 +115,11 @@ final class UserDictionaryStore {
     private func persist() {
         if let data = try? JSONEncoder().encode(entries) {
             defaults.set(data, forKey: Self.storageKey)
+            // 本体の後にトークンを書く (読む側の変更検知, バッチF §8)。
+            // 自分の書き込みは entries に反映済みなので、読み直しは不要。
+            let token = UUID().uuidString
+            defaults.set(token, forKey: Self.tokenKey)
+            loadedToken = token
         }
     }
 
@@ -104,10 +131,29 @@ final class UserDictionaryStore {
     /// 変換は長音符 ー を直前の母音へ展開してしまう (タワー → たわあ)
     /// ため、読みが変わってしまう。カタカナの範囲だけをコードポイント
     /// のずらしで写し、ー と ・ はそのまま残す。
+    ///
+    /// バッチF §22: ずらしの前に次の2段を行う。
+    /// 1. 半角カナ (U+FF61–U+FF9F) だけを1文字ずつ互換分解 (NFKC) で全角へ
+    ///    写す (ｶ → カ、ﾞ → 結合濁点 U+3099、ｰ → ー)。文字列全体には NFKC を
+    ///    かけない (全角英数などほかの文字まで書き換わるため)。
+    /// 2. 全体を NFC で合成する。分離表記の濁点・半濁点 (か + U+3099) は
+    ///    合成済み (が) になり、変換対象 (合成済みのかな) と一致する。
+    ///    NFC は長音符 ー・中黒 ・ に影響しない。
+    /// ヷヸヹヺ (U+30F7–U+30FA。ﾜﾞ も NFC でここへ合成される) とヽヾ は
+    /// ひらがなに対応する合成済み文字が無い・ローマ字/フリック入力の変換
+    /// 対象に現れないため写さず、isValidReading で .invalidReading になる。
     static func normalizedReading(_ raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        var scalars = String.UnicodeScalarView()
+        var widened = ""
         for scalar in trimmed.unicodeScalars {
+            if (0xFF61...0xFF9F).contains(scalar.value) {
+                widened += String(Character(scalar)).decomposedStringWithCompatibilityMapping
+            } else {
+                widened.unicodeScalars.append(scalar)
+            }
+        }
+        var scalars = String.UnicodeScalarView()
+        for scalar in widened.precomposedStringWithCanonicalMapping.unicodeScalars {
             if (0x30A1...0x30F6).contains(scalar.value),
                let mapped = UnicodeScalar(scalar.value - 0x60) {
                 scalars.append(mapped)
@@ -126,10 +172,13 @@ final class UserDictionaryStore {
     /// よみとして受理できるか。ひらがなと長音符・中黒だけを許す。
     /// 漢字やローマ字のよみは、変換対象 (かな文字列) と一致せず
     /// 永遠に候補へ出ないので、登録時点で弾く。
+    /// 許可するのは「ひらがなとして割り当て済みのコードポイント」だけで、
+    /// ひらがなブロック内の未割当 (U+3040、U+3097、U+3098) は弾く (バッチF §22)。
     static func isValidReading(_ reading: String) -> Bool {
         guard !reading.isEmpty, reading.count <= maxReadingLength else { return false }
         return reading.unicodeScalars.allSatisfy { scalar in
-            (0x3040...0x309F).contains(scalar.value)  // ひらがな
+            (0x3041...0x3096).contains(scalar.value)  // ぁ〜ゖ
+                || (0x3099...0x309F).contains(scalar.value)  // 濁点・半濁点 (結合/非結合)・ゝゞ・ゟ
                 || scalar.value == 0x30FC  // ー (長音符)
                 || scalar.value == 0x30FB  // ・ (中黒)
         }

@@ -111,6 +111,14 @@ targets:
         # DYLD "Library missing"). Never remove this: without
         # @executable_path/../../Frameworks the keyboard cannot start.
         LD_RUNPATH_SEARCH_PATHS: '$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks'
+        # v2 リランク重み (rerank_weights.bin 約17MB + rerank_vocab.json) の同梱の
+        # 切り替え (バッチF §16(b))。既定は同梱する (空)。外す判断は製品責任者が
+        # v3 の安定実績を見て行い、そのときだけ
+        #   NK_EXCLUDE_V2_WEIGHTS: rerank_weights.bin rerank_vocab.json
+        # に変える。重みが無ければ RerankScorer.shared は nil になり、v3 も
+        # 読めない端末ではリランクなしの従来順で変換する (クラッシュしない)。
+        NK_EXCLUDE_V2_WEIGHTS: ""
+        EXCLUDED_SOURCE_FILE_NAMES: $(inherited) $(NK_EXCLUDE_V2_WEIGHTS)
     info:
       path: Keyboard/Info.plist
       properties:

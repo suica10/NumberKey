@@ -17,8 +17,8 @@ let package = Package(
         .target(
             name: "PhraseStore",
             path: "Keyboard",
-            exclude: ["BufferDocument.swift", "ConversionService.swift", "KeyboardCanvas.swift", "KeyboardViewController.swift", "MarkedTextSession.swift", "Info.plist", "NumberKeyKeyboard.entitlements", "PrivacyInfo.xcprivacy"],
-            sources: ["PhraseStore.swift", "ClipboardHistory.swift", "EnglishSuggest.swift", "EnglishWordMode.swift", "EmojiData.swift", "DictionaryPacks.swift", "UserDictionary.swift", "PurchaseState.swift", "KeyboardSettings.swift", "KeyboardAppearance.swift", "FlickPopupGeometry.swift", "PasteText.swift", "PendingConversionInput.swift", "SharedTextImport.swift", "CommittedContext.swift"]
+            exclude: ["BufferDocument.swift", "ConversionService.swift", "KeyboardCanvas.swift", "KeyboardViewController.swift", "Info.plist", "NumberKeyKeyboard.entitlements", "PrivacyInfo.xcprivacy"],
+            sources: ["PhraseStore.swift", "ClipboardHistory.swift", "EnglishSuggest.swift", "EnglishWordMode.swift", "EmojiData.swift", "DictionaryPacks.swift", "UserDictionary.swift", "PurchaseState.swift", "KeyboardSettings.swift", "KeyboardAppearance.swift", "FlickPopupGeometry.swift", "PasteText.swift", "PendingConversionInput.swift", "SharedTextImport.swift", "CommittedContext.swift", "MarkedTextSession.swift", "PerfProbe.swift"]
         ),
         .testTarget(
             name: "ConversionTests",

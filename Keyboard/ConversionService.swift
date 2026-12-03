@@ -1,8 +1,41 @@
 import Foundation
 import KanaKanjiConverterModuleWithDefaultDictionary
 
+/// 変換リクエストの世代番号の発行元 (プロセス共有, バッチF §10)。
+/// ConversionService がプロセスで1つになったため、世代は VC ごとの
+/// revision ではなくこの単調増加の番号を使う (作り直した VC の revision は
+/// 0 から始まり、前の VC の世代より小さいと全リクエストが「古い」と
+/// みなされて捨てられてしまう)。
+final class ConversionGeneration: @unchecked Sendable {
+    static let shared = ConversionGeneration()
+    private let lock = NSLock()
+    private var value = 0
+    func next() -> Int {
+        lock.lock(); defer { lock.unlock() }
+        value += 1
+        return value
+    }
+}
+
+/// 確定時に学習へ渡す対象 (バッチF §21 案A)。変換結果と一緒に値で受け取り、
+/// 確定時にそのまま learn へ渡す。ConversionService 側の共有の可変マップに
+/// 依存しないので、確定直後に次の打鍵の変換が先に走っても学習は失われない。
+/// 中身は変換器が isLearningTarget を立てた候補だけ (ユーザー辞書・パック・
+/// 英字候補は変換器の候補ではないので含まれない)。
+struct LearningTargets: @unchecked Sendable {
+    fileprivate var candidates: [String: Candidate] = [:]
+    static let empty = LearningTargets()
+    var isEmpty: Bool { candidates.isEmpty }
+    func contains(_ text: String) -> Bool { candidates[text] != nil }
+}
+
 /// The converter and its caches are confined to one actor; no text is sent off-device.
+/// キーボード拡張は shared をプロセスで1つだけ使う (バッチF §10 案A)。
+/// これにより ContextRerankScorer.shared の呼び出し元も1つの actor に
+/// 限られ、ウォームアップ (変換器の辞書読み込み) もプロセスで1回になる。
+/// テストは従来どおり個別のインスタンスを作ってよい。
 actor ConversionService {
+    static let shared = ConversionService()
     /// 変換時間の計測フック (名前, 経過ミリ秒)。PerfProbe は拡張モジュール側に
     /// あるため、このファイル単体でビルドされる SwiftPM 検証ターゲットからは
     /// 直接参照できない。アプリ側が起動時に sink を差し込む (未設定なら無計測)。
@@ -11,6 +44,10 @@ actor ConversionService {
     /// SwiftPM テストでは重みが Bundle.main に無いため RerankScorer.shared
     /// が nil になる。本番では常に nil で、shared が使われる。
     static var scorerOverride: RerankScorer?
+    /// v3 スコアラの検証用差し込み口 (scorerOverride と同じ事情)。本番では
+    /// 常に nil で、ContextRerankScorer.shared が使われる。v3 が使えるとき
+    /// v2 (RerankScorer.shared) には触れないことの検証に使う (バッチF §16(b))。
+    static var contextScorerOverride: ContextRerankScorer?
     private var converter: KanaKanjiConverter?
     private var learningCandidates: [String: Candidate] = [:]
     /// 最後に受け付けた変換リクエストの世代。actor は直列実行なので、古い
@@ -34,20 +71,31 @@ actor ConversionService {
     /// 世代遅れでスキップした場合は nil を返す（本当に候補が無い場合の [] と区別する）。
     /// context は同じフィールドで確定済みのテキスト (LM v3 の文脈条件付け用)。
     func candidates(for composition: ComposingText, generation: Int, context: String = "") -> [String]? {
-        let target = composition.convertTarget
+        conversion(for: composition, generation: generation, context: context)?.candidates
+    }
+
+    /// 変換結果と、その候補のうち学習対象のもの (確定時に learn(_:from:) へ渡す)。
+    /// 世代遅れでスキップした場合は nil。
+    func conversion(for composition: ComposingText, generation: Int, context: String = "")
+        -> (candidates: [String], learning: LearningTargets)? {
         if generation < newestGeneration {
             return nil
         }
         newestGeneration = generation
         guard !composition.isEmpty else {
             learningCandidates.removeAll()
-            return []
+            return ([], .empty)
         }
         warmUp()
         guard let converter else {
-            return []
+            return ([], .empty)
         }
         learningCandidates.removeAll()
+        let ranked = rankedCandidates(for: composition, converter: converter, context: context)
+        return (ranked, LearningTargets(candidates: learningCandidates))
+    }
+
+    private func rankedCandidates(for composition: ComposingText, converter: KanaKanjiConverter, context: String) -> [String] {
         let convStart = ProcessInfo.processInfo.systemUptime
         let visibleCandidates = fullInputCandidates(for: composition, converter: converter)
         let top = visibleCandidates.prefix(12).map { $0 }
@@ -56,7 +104,7 @@ actor ConversionService {
         // 係数はオフライン評価で検証済み (dev で決定: test top1 0.902、
         // 素の順序 0.824 / v2 経路 0.650)。検証用差し込み口 (scorerOverride)
         // が設定されている場合は従来経路を優先し、テストの意味を変えない。
-        if Self.scorerOverride == nil, let v3 = ContextRerankScorer.shared {
+        if Self.scorerOverride == nil, let v3 = Self.contextScorerOverride ?? ContextRerankScorer.shared {
             let scores = v3.score(top, context: context)
             let joyo = JoyoKanji.shared
             let adjusted = top.indices.map { i in
@@ -122,8 +170,17 @@ actor ConversionService {
         }
     }
 
+    /// 直近の変換結果から学習する (従来の経路。直後に次の変換が走ると
+    /// 対象が消えるため、キーボードは learn(_:from:) を使う)。
     func learn(_ text: String) {
-        guard let converter, let candidate = learningCandidates[text], candidate.isLearningTarget else { return }
+        learn(text, from: LearningTargets(candidates: learningCandidates))
+    }
+
+    /// 確定時に受け取っていた学習対象から学習する (バッチF §21 案A)。
+    /// 共有の learningCandidates は見ないので、その間に candidates() が
+    /// 走っても影響を受けない。対象は isLearningTarget の候補だけ。
+    func learn(_ text: String, from targets: LearningTargets) {
+        guard let converter, let candidate = targets.candidates[text], candidate.isLearningTarget else { return }
         converter.updateLearningData(candidate)
         converter.commitUpdateLearningData()
     }

@@ -8,8 +8,11 @@ import Foundation
 //
 // 設計 (ユーザーとの合意事項):
 // - 辞書ごとに設定で ON/OFF でき、OFF の辞書はデータ自体を読み込まない。
+//   読み込み済みの辞書を OFF にした・試用終了で使えなくなった・メモリ警告を
+//   受けた場合は、パース済みデータをキャッシュから捨てる (バッチF §11,
+//   DictionaryPackLibrary.evict)。再度必要になれば遅延読み込みで読み直す。
 //   設定は v0.3.31 からホストアプリで変え、App Group の共有 UserDefaults
-//   に置く。キーボードは開くたびにその値を読む。
+//   に置く。キーボードは変更トークンが変わったときだけ値を読み直す。
 // - 有効な辞書も初回利用時に遅延ロードする (起動経路に載せない)。
 // - SNS パックは候補列の先頭に固定する (変換・リランク・タイポ補正の
 //   後段で差し込むので、並び替えでは動かない)。それ以外の有効なパックは
@@ -82,6 +85,9 @@ struct DictionaryPackData {
     static func parse(_ data: Data) -> DictionaryPackData {
         guard let text = String(data: data, encoding: .utf8) else { return DictionaryPackData() }
         var result = DictionaryPackData()
+        // パターンの重複判定は Set で行う (線形照合の O(n²) をやめる, バッチF §16(a))。
+        // 順序は配列 patterns の追加順のまま (初出優先) で、結果は従来と同一。
+        var seenPatterns = Set<String>()
         for line in text.split(separator: "\n") {
             let parts = line.split(separator: "\t", maxSplits: 1)
             guard parts.count == 2 else { continue }
@@ -90,7 +96,8 @@ struct DictionaryPackData {
             guard !reading.isEmpty, !surface.isEmpty else { continue }
             if reading.allSatisfy({ $0.isASCII }) {
                 let key = reading.lowercased()
-                if !result.patterns.contains(where: { $0.input == key && $0.surface == surface }) {
+                // 読み (ASCII) にタブは入らない (行を最初のタブで分けている) ので区切りに使える。
+                if seenPatterns.insert(key + "\t" + surface).inserted {
                     result.patterns.append((input: key, surface: surface))
                 }
             } else {
@@ -169,11 +176,20 @@ final class DictionaryPackStore {
     // v2: SNS パックを標準 ON で追加したため、保存済み設定がある端末にも
     // 初期状態を一度だけ再適用する (キーを上げると旧設定は読まれなくなる)。
     private static let storageKey = "dictionaryPacks.enabled.v2"
+    /// 変更トークン (バッチF §8)。setEnabled のたびに新しい UUID を「本体の
+    /// 後に」書く。読む側はトークンが前回と同じなら配列の読み直しと Set の
+    /// 再構築を省く (SelectionHistoryStore / UserDictionaryStore と同じ規則)。
+    private static let tokenKey = "dictionaryPacks.enabled.v2.token"
     /// App Group (KeyboardSettings.appGroupIdentifier / PurchaseFlags と一致させること)。
     /// ホストアプリのトグルとキーボード拡張が読み書きする共有先。
     private static let appGroupIdentifier = "group.jp.onejpkey.NumberKey"
     private let defaults: UserDefaults
     private var enabled: Set<DictionaryPackID>
+    private var loadedToken: String?
+    /// 変更の確認 (トークン1つの読み取り) をした回数 (テスト用)。
+    private(set) var changeCheckCount = 0
+    /// 有効集合の配列を UserDefaults から読み直した回数 (テスト用)。
+    private(set) var storageReadCount = 0
 
     /// - Parameters:
     ///   - defaults: 読み書き先。`nil` なら App Group の共有スイート
@@ -185,6 +201,8 @@ final class DictionaryPackStore {
     init(defaults: UserDefaults? = nil, legacyDefaults: UserDefaults? = nil) {
         let resolved = defaults ?? UserDefaults(suiteName: Self.appGroupIdentifier) ?? .standard
         self.defaults = resolved
+        // トークン → 本体 の順に読む。
+        loadedToken = resolved.string(forKey: Self.tokenKey)
         var initial: Set<DictionaryPackID>?
         if let raw = resolved.stringArray(forKey: Self.storageKey) {
             initial = Set(raw.compactMap(DictionaryPackID.init(rawValue:)))
@@ -194,22 +212,42 @@ final class DictionaryPackStore {
             // 初回移行: 旧設定を共有先へそのまま写す (現在の設定を失わない)。
             initial = Set(raw.compactMap(DictionaryPackID.init(rawValue:)))
             resolved.set(raw, forKey: Self.storageKey)
+            let token = UUID().uuidString
+            resolved.set(token, forKey: Self.tokenKey)
+            loadedToken = token
         }
         enabled = initial ?? Set(DictionaryPackID.allCases.filter { $0.defaultEnabled })
     }
 
-    func isEnabled(_ id: DictionaryPackID) -> Bool {
-        // 共有先に値があれば読み直す。ホストアプリ側で切り替えた分も
-        // その場で反映される (設定は次回オープンから、の約束より速く付く)。
-        if let raw = defaults.stringArray(forKey: Self.storageKey) {
-            enabled = Set(raw.compactMap(DictionaryPackID.init(rawValue:)))
+    /// 現在有効なパックの集合。変更トークンが前回から変わっていたときだけ
+    /// 共有先の配列を読み直す (ホストアプリ側で切り替えた分もその場で反映
+    /// される)。変換1回の中では、これを1回だけ呼んで使い回すこと (§8-2)。
+    func enabledPacks() -> Set<DictionaryPackID> {
+        changeCheckCount += 1
+        let token = defaults.string(forKey: Self.tokenKey)
+        if token != loadedToken {
+            loadedToken = token
+            storageReadCount += 1
+            if let raw = defaults.stringArray(forKey: Self.storageKey) {
+                enabled = Set(raw.compactMap(DictionaryPackID.init(rawValue:)))
+            }
         }
-        return enabled.contains(id)
+        return enabled
+    }
+
+    func isEnabled(_ id: DictionaryPackID) -> Bool {
+        enabledPacks().contains(id)
     }
 
     func setEnabled(_ id: DictionaryPackID, _ value: Bool) {
-        if value { enabled.insert(id) } else { enabled.remove(id) }
+        // 他プロセスの変更を先に取り込んでから自分の変更を足す。
+        var updated = enabledPacks()
+        if value { updated.insert(id) } else { updated.remove(id) }
+        enabled = updated
         defaults.set(enabled.map { $0.rawValue }.sorted(), forKey: Self.storageKey)
+        let token = UUID().uuidString
+        defaults.set(token, forKey: Self.tokenKey)
+        loadedToken = token
     }
 }
 
@@ -228,6 +266,10 @@ enum DictionaryPackLoading {
 }
 
 final class DictionaryPackLibrary: @unchecked Sendable {
+    /// キーボード拡張が使うプロセス共有のライブラリ (バッチF §11)。VC が
+    /// 作り直されてもパース済みデータを読み直さず、プロセス内に複製しない。
+    static let shared = DictionaryPackLibrary(loading: .background)
+
     /// cache / requested は lock で守る (読み込みキューとメインスレッドの両方から触る)。
     private let lock = NSLock()
     private var cache: [DictionaryPackID: DictionaryPackData] = [:]
@@ -284,9 +326,42 @@ final class DictionaryPackLibrary: @unchecked Sendable {
     /// 判定する (無効な間は呼ばない)。synchronous 方式でも呼び出し元を
     /// 止めないよう、読み込みは常にキューで行う。
     func prefetch(store: DictionaryPackStore) {
-        for id in DictionaryPackID.allCases where store.isEnabled(id) {
+        let enabled = store.enabledPacks()
+        for id in DictionaryPackID.allCases where enabled.contains(id) {
             requestLoad(id)
         }
+    }
+
+    // MARK: 解放 (バッチF §11)
+    //
+    // パース済みデータは値型 (配列・辞書) なので、収集中の呼び出し側が
+    // 取り出したコピーは解放後も参照カウントで生き続け、変換結果は壊れない。
+    // 解放したパックは requested からも外すので、次に必要になったときに
+    // 通常の遅延読み込み (background ならキュー、synchronous ならその場) で
+    // 読み直される。読み込み中に解放した場合は、読み込み完了でいったん
+    // キャッシュに入り、次の解放の機会に捨てられる (無効なパックの候補は
+    // 収集側が有効集合で絞るので出ない)。
+
+    /// keeping に含まれないパックのデータをキャッシュから捨てる。
+    /// OFF にされたパック・試用終了で使えないパック (keeping を空にする)・
+    /// メモリ警告時の解放に使う。捨てたパックの一覧を返す (テスト用)。
+    @discardableResult
+    func evict(keeping: Set<DictionaryPackID>) -> [DictionaryPackID] {
+        lock.lock(); defer { lock.unlock() }
+        // 読み込み中 (requested だがまだ cache に無い) のパックは触らない
+        // (二重にキューへ積まないため)。完了後の次の解放の機会に捨てる。
+        let doomed = DictionaryPackID.allCases.filter { !keeping.contains($0) && cache[$0] != nil }
+        for id in doomed {
+            cache[id] = nil
+            requested.remove(id)
+        }
+        return doomed
+    }
+
+    /// キャッシュに読み込み済みのパック (テスト・診断用)。
+    var loadedPacks: Set<DictionaryPackID> {
+        lock.lock(); defer { lock.unlock() }
+        return Set(cache.keys)
     }
 
     /// 依頼済みの読み込みがすべて終わるまで待つ (テスト用。メインスレッドの
@@ -311,8 +386,9 @@ final class DictionaryPackLibrary: @unchecked Sendable {
     /// 有効な全パックから、かな読みに完全一致する表記をパック順に集める。
     func surfaces(forKana kana: String, store: DictionaryPackStore) -> [String] {
         guard !kana.isEmpty else { return [] }
+        let enabled = store.enabledPacks()
         var result: [String] = []
-        for id in DictionaryPackID.allCases where store.isEnabled(id) {
+        for id in DictionaryPackID.allCases where enabled.contains(id) {
             guard let pack = availableData(for: id) else { continue }
             for surface in pack.surfaces(forKana: kana) where !result.contains(surface) {
                 result.append(surface)
@@ -321,10 +397,40 @@ final class DictionaryPackLibrary: @unchecked Sendable {
         return result
     }
 
+    /// 変換1回分のパック候補 (バッチF §8-2/§8-3)。
+    struct Extras: Equatable {
+        var pinned: [String] = []
+        var appended: [String] = []
+        var predicted: [String] = []
+    }
+
+    /// pinned / appended / predicted をまとめて集める。有効集合の取得は
+    /// 1回だけで、完全一致 (appended) の収集結果は predicted の除外にも
+    /// そのまま使う (再収集しない)。結果は個別の pinnedSurfaces /
+    /// appendedSurfaces / predictedSurfaces を順に呼んだ場合と同一。
+    func extras(forKana kana: String, store: DictionaryPackStore) -> Extras {
+        guard !kana.isEmpty else { return Extras() }
+        return extras(forKana: kana, enabled: store.enabledPacks())
+    }
+
+    func extras(forKana kana: String, enabled: Set<DictionaryPackID>) -> Extras {
+        guard !kana.isEmpty else { return Extras() }
+        let appended = appendedSurfaces(forKana: kana, enabled: enabled)
+        return Extras(
+            pinned: pinnedSurfaces(forKana: kana, enabled: enabled),
+            appended: appended,
+            predicted: predictedSurfaces(forKana: kana, enabled: enabled, exact: appended))
+    }
+
     /// SNS パックの表記だけを集める (候補列の先頭固定用)。
     /// SNS が OFF なら空 (データ自体にも触れない)。
     func pinnedSurfaces(forKana kana: String, store: DictionaryPackStore) -> [String] {
-        guard !kana.isEmpty, store.isEnabled(.sns) else { return [] }
+        guard !kana.isEmpty else { return [] }
+        return pinnedSurfaces(forKana: kana, enabled: store.enabledPacks())
+    }
+
+    private func pinnedSurfaces(forKana kana: String, enabled: Set<DictionaryPackID>) -> [String] {
+        guard !kana.isEmpty, enabled.contains(.sns) else { return [] }
         return availableData(for: .sns)?.surfaces(forKana: kana) ?? []
     }
 
@@ -332,8 +438,13 @@ final class DictionaryPackLibrary: @unchecked Sendable {
     /// 集める (候補列の先頭候補直後への差し込み用)。
     func appendedSurfaces(forKana kana: String, store: DictionaryPackStore) -> [String] {
         guard !kana.isEmpty else { return [] }
+        return appendedSurfaces(forKana: kana, enabled: store.enabledPacks())
+    }
+
+    private func appendedSurfaces(forKana kana: String, enabled: Set<DictionaryPackID>) -> [String] {
+        guard !kana.isEmpty else { return [] }
         var result: [String] = []
-        for id in DictionaryPackID.allCases where id != .sns && store.isEnabled(id) {
+        for id in DictionaryPackID.allCases where id != .sns && enabled.contains(id) {
             guard let pack = availableData(for: id) else { continue }
             for surface in pack.surfaces(forKana: kana) where !result.contains(surface) {
                 result.append(surface)
@@ -349,9 +460,17 @@ final class DictionaryPackLibrary: @unchecked Sendable {
     /// 予測専用帯にのみ置くこと (build 88 の二段構成)。
     func predictedSurfaces(forKana kana: String, store: DictionaryPackStore) -> [String] {
         guard kana.count >= 3 else { return [] }
-        let exact = Set(appendedSurfaces(forKana: kana, store: store))
+        let enabled = store.enabledPacks()
+        return predictedSurfaces(forKana: kana, enabled: enabled,
+                                 exact: appendedSurfaces(forKana: kana, enabled: enabled))
+    }
+
+    /// - Parameter exact: 同じ kana の appendedSurfaces の結果 (除外に使う)。
+    private func predictedSurfaces(forKana kana: String, enabled: Set<DictionaryPackID>, exact exactList: [String]) -> [String] {
+        guard kana.count >= 3 else { return [] }
+        let exact = Set(exactList)
         var result: [String] = []
-        for id in DictionaryPackID.allCases where id != .sns && store.isEnabled(id) {
+        for id in DictionaryPackID.allCases where id != .sns && enabled.contains(id) {
             guard let pack = availableData(for: id) else { continue }
             for surface in pack.prefixSurfaces(forPrefix: kana, limit: 10)
             where !exact.contains(surface) && !result.contains(surface) {
@@ -402,8 +521,9 @@ final class DictionaryPackLibrary: @unchecked Sendable {
     /// その回は外す。
     func patternCompletions(forTyped typed: String, store: DictionaryPackStore) -> [String] {
         guard typed.count >= 2 else { return [] }
+        let enabled = store.enabledPacks()
         var result: [String] = []
-        for id in DictionaryPackID.allCases where id.hasPatternEntries && store.isEnabled(id) {
+        for id in DictionaryPackID.allCases where id.hasPatternEntries && enabled.contains(id) {
             guard let pack = availableData(for: id) else { continue }
             for surface in pack.patternCompletions(forTyped: typed) where !result.contains(surface) {
                 result.append(surface)

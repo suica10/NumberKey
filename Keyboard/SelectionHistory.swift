@@ -15,8 +15,24 @@ import Foundation
 // 保存先は辞書パック設定と同じ App Group の共有 UserDefaults
 // (端末内のみ、ネットワーク送信なし)。
 
-final class SelectionHistoryStore {
+// 変更検知と保存 (バッチF §8 / §19):
+// - 全読み (最大500件の [[String]]) は、変更トークン (storageKey + ".token")
+//   が前回の読み込みから変わったときだけ行う。変化が無ければメモリ上の
+//   一覧を使い回す。トークンは保存のたびに新しい UUID にする (連番だと
+//   アプリとキーボードが同時に書いたときに同じ値になり、変化を見逃す)。
+// - 書き込みは「本体 → トークン」の順、読み込みは「トークン → 本体」の順。
+//   この順序なら、古いトークンと新しい本体の組を覚えることはあっても
+//   (次回トークン不一致で読み直すだけ)、新しいトークンと古い本体の組を
+//   覚えて変化を見逃し続けることは無い。
+// - asynchronousSave: true (キーボード) では、メモリ上の一覧は record の
+//   その場で更新し、UserDefaults への書き込みだけを専用の直列キューで行う。
+//   直列キューなので保存の順序は記録の順序どおりで、各保存はその時点の
+//   一覧全体を書くため、最後の保存が最新の内容になる (欠落・逆転なし)。
+//   保存待ちがある間は、トークンが自分の書きかけと食い違っても読み直さない
+//   (メモリ上の一覧の方が新しい)。flush() で保存待ちを書き切れる。
+final class SelectionHistoryStore: @unchecked Sendable {
     private static let storageKey = "selectionHistory.v1"
+    private static let tokenKey = "selectionHistory.v1.token"
     /// App Group (DictionaryPackStore / PurchaseFlags と一致させること)。
     private static let appGroupIdentifier = "group.jp.onejpkey.NumberKey"
     /// 1つの読みに保持する候補の上限 (新しい順)。
@@ -25,28 +41,71 @@ final class SelectionHistoryStore {
     static let maxReadings = 500
 
     private let defaults: UserDefaults
+    private let asynchronousSave: Bool
+    private let saveQueue = DispatchQueue(label: "jp.onejpkey.NumberKey.selectionHistory", qos: .utility)
+    /// cache / cachedToken / pendingSaves は lock で守る (保存キューからも触る)。
+    private let lock = NSLock()
+    private var cache: [[String]]?
+    private var cachedToken: String?
+    private var pendingSaves = 0
+    /// UserDefaults から全読みした回数 (テスト用)。
+    private(set) var fullLoadCount = 0
 
-    /// - Parameter defaults: 読み書き先。`nil` なら App Group の共有
-    ///   スイート (取得できなければ .standard にフォールバック)。
-    init(defaults: UserDefaults? = nil) {
+    /// - Parameters:
+    ///   - defaults: 読み書き先。`nil` なら App Group の共有スイート
+    ///     (取得できなければ .standard にフォールバック)。
+    ///   - asynchronousSave: true なら保存を直列キューで行う (キーボード用)。
+    init(defaults: UserDefaults? = nil, asynchronousSave: Bool = false) {
         self.defaults = defaults ?? UserDefaults(suiteName: Self.appGroupIdentifier) ?? .standard
+        self.asynchronousSave = asynchronousSave
     }
 
     // 保存形式: [[String]]。各要素は [読み, 第1候補, 第2候補, ...] で、
     // 要素 (読み) の並びも候補の並びも「記録が新しい順」。
-    private func load() -> [[String]] {
-        guard let raw = defaults.array(forKey: Self.storageKey) else { return [] }
-        return raw.compactMap { $0 as? [String] }
+    /// 現在の一覧。変更トークンが変わっていなければメモリ上のものを返す。
+    /// lock を取った状態で呼ぶこと。
+    private func currentEntriesLocked() -> [[String]] {
+        if let cache, pendingSaves > 0 { return cache }
+        let token = defaults.string(forKey: Self.tokenKey)
+        if let cache, token == cachedToken { return cache }
+        fullLoadCount += 1
+        let loaded = (defaults.array(forKey: Self.storageKey) ?? []).compactMap { $0 as? [String] }
+        cache = loaded
+        cachedToken = token
+        return loaded
     }
 
     private func save(_ entries: [[String]]) {
-        defaults.set(entries, forKey: Self.storageKey)
+        let token = UUID().uuidString
+        lock.lock()
+        cache = entries
+        cachedToken = token
+        guard asynchronousSave else {
+            lock.unlock()
+            defaults.set(entries, forKey: Self.storageKey)
+            defaults.set(token, forKey: Self.tokenKey)
+            return
+        }
+        pendingSaves += 1
+        lock.unlock()
+        saveQueue.async { [self] in
+            defaults.set(entries, forKey: Self.storageKey)
+            defaults.set(token, forKey: Self.tokenKey)
+            lock.lock(); pendingSaves -= 1; lock.unlock()
+        }
+    }
+
+    /// 保存待ちを書き切るまで待つ (キーボードを閉じるとき・テスト用)。
+    func flush() {
+        saveQueue.sync {}
     }
 
     /// 確定を記録する。同じ読み・同じ候補の再記録は順位の更新だけになる。
     func record(reading: String, choice: String) {
         guard !reading.isEmpty, !choice.isEmpty else { return }
-        var entries = load()
+        lock.lock()
+        var entries = currentEntriesLocked()
+        lock.unlock()
         var choices: [String] = []
         if let index = entries.firstIndex(where: { $0.first == reading }) {
             choices = Array(entries.remove(at: index).dropFirst())
@@ -63,7 +122,10 @@ final class SelectionHistoryStore {
 
     /// 読みに対する記録済み候補 (新しい順)。記録が無ければ空。
     func choices(for reading: String) -> [String] {
-        guard let entry = load().first(where: { $0.first == reading }) else { return [] }
+        lock.lock()
+        let entries = currentEntriesLocked()
+        lock.unlock()
+        guard let entry = entries.first(where: { $0.first == reading }) else { return [] }
         return Array(entry.dropFirst())
     }
 

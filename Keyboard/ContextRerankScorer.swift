@@ -26,7 +26,8 @@ final class ContextRerankScorer: @unchecked Sendable {
     private let vocabSize: Int
     private let charToID: [UInt32: Int]
     private let bosID: Int, eosID: Int, ctxID: Int, unkID: Int
-    private let data: Data
+    /// NSData の bytes はその NSData が生きている間有効 (RerankScorer と同じ, バッチF §20)。
+    private let data: NSData
     private let emb: UnsafePointer<Float>
     private let wih0: UnsafePointer<Float>, whh0: UnsafePointer<Float>
     private let bih0: UnsafePointer<Float>, bhh0: UnsafePointer<Float>
@@ -35,10 +36,21 @@ final class ContextRerankScorer: @unchecked Sendable {
     private let wout: UnsafePointer<Float>, bout: UnsafePointer<Float>
 
     /// プライミング済み隠れ状態のキャッシュ (直近の文脈 1 件分)。
-    /// 呼び出しは ConversionService (actor) から直列に来る前提。
+    /// 本番の呼び出し元は ConversionService.shared (プロセスで1つの actor)
+    /// だけなので直列に来る (バッチF §10 案A で構造上保証)。テスト等で
+    /// 複数の ConversionService から呼ばれても壊れないよう、score 全体を
+    /// scoreLock で直列化する (競合が無ければロックの費用は無視できる)。
     private var cachedContext: String?
     private var cachedH1: [Float] = []
     private var cachedH2: [Float] = []
+    private let scoreLock = NSLock()
+    /// GRU 2 層ぶんの r/z ゲート用バイアス和 (bih + bhh の先頭 2H)。
+    /// 行列積の出力へ一括で足すため、初期化時に一度だけ作る (バッチF §13)。
+    private let biasRZ0: [Float]
+    private let biasRZ1: [Float]
+    /// softmax / GRU ゲートを vForce・vDSP で計算するか (バッチF §13)。
+    /// false は従来のスカラーループ (等価性テスト・ベンチマーク用の参照実装)。
+    var usesVectorizedMath = true
 
     init(weightsURL: URL, vocabURL: URL) throws {
         let vocabData = try Data(contentsOf: vocabURL)
@@ -64,11 +76,9 @@ final class ContextRerankScorer: @unchecked Sendable {
         eosID = try special("<eos>")
         ctxID = try special("<ctx>")
         unkID = try special("<unk>")
-        let loaded = try Data(contentsOf: weightsURL, options: [.mappedIfSafe])
+        let loaded = try NSData(contentsOf: weightsURL, options: [.mappedIfSafe])
         data = loaded
-        let base = loaded.withUnsafeBytes { raw in
-            raw.baseAddress!.assumingMemoryBound(to: Float.self)
-        }
+        let base = loaded.bytes.assumingMemoryBound(to: Float.self)
         func pointer(_ name: String) throws -> UnsafePointer<Float> {
             guard let entry = manifest[name], entry.count == 2 else {
                 throw NSError(domain: "ContextRerankScorer", code: 2)
@@ -81,6 +91,13 @@ final class ContextRerankScorer: @unchecked Sendable {
         wih1 = try pointer("gru.weight_ih_l1"); whh1 = try pointer("gru.weight_hh_l1")
         bih1 = try pointer("gru.bias_ih_l1"); bhh1 = try pointer("gru.bias_hh_l1")
         wout = try pointer("out.weight"); bout = try pointer("out.bias")
+        // self のプロパティは初期化完了前に読まないよう、ローカルだけで作る。
+        let twoH = 2 * 512  // hidden
+        func biasSum(_ a: UnsafePointer<Float>, _ b: UnsafePointer<Float>) -> [Float] {
+            (0..<twoH).map { a[$0] + b[$0] }
+        }
+        biasRZ0 = try biasSum(pointer("gru.bias_ih_l0"), pointer("gru.bias_hh_l0"))
+        biasRZ1 = try biasSum(pointer("gru.bias_ih_l1"), pointer("gru.bias_hh_l1"))
     }
 
     private func gemm(_ a: UnsafePointer<Float>, _ lda: Int32, _ b: UnsafePointer<Float>, _ ldb: Int32,
@@ -96,10 +113,26 @@ final class ContextRerankScorer: @unchecked Sendable {
         let H = hidden
         func layer(x: UnsafePointer<Float>, inDim: Int, h: inout [Float],
                    wih: UnsafePointer<Float>, whh: UnsafePointer<Float>,
-                   bih: UnsafePointer<Float>, bhh: UnsafePointer<Float>) {
+                   bih: UnsafePointer<Float>, bhh: UnsafePointer<Float>, biasRZ: [Float]) {
             h.withUnsafeBufferPointer { hb in
                 gemm(x, Int32(inDim), wih, Int32(inDim), &gi, Int32(3 * H), rows: Int32(n), cols: Int32(3 * H), inner: Int32(inDim))
                 gemm(hb.baseAddress!, Int32(H), whh, Int32(H), &gh, Int32(3 * H), rows: Int32(n), cols: Int32(3 * H), inner: Int32(H))
+            }
+            if usesVectorizedMath {
+                gi.withUnsafeMutableBufferPointer { gip in
+                    gh.withUnsafeMutableBufferPointer { ghp in
+                        h.withUnsafeMutableBufferPointer { hp in
+                            biasRZ.withUnsafeBufferPointer { brz in
+                                for i in 0..<n where active[i] {
+                                    Self.gruGates(gi: gip.baseAddress! + i * 3 * H, gh: ghp.baseAddress! + i * 3 * H,
+                                                  h: hp.baseAddress! + i * H, hidden: H, biasRZ: brz.baseAddress!,
+                                                  bihN: bih + 2 * H, bhhN: bhh + 2 * H)
+                                }
+                            }
+                        }
+                    }
+                }
+                return
             }
             for i in 0..<n where active[i] {
                 let go = i * 3 * H, ho = i * H
@@ -112,10 +145,64 @@ final class ContextRerankScorer: @unchecked Sendable {
             }
         }
         // x は layer0 への入力ベクトル列 (埋め込み済み) として受け取る。
-        layer(x: x, inDim: inDim, h: &h1, wih: wih0, whh: whh0, bih: bih0, bhh: bhh0)
+        layer(x: x, inDim: inDim, h: &h1, wih: wih0, whh: whh0, bih: bih0, bhh: bhh0, biasRZ: biasRZ0)
         h1.withUnsafeBufferPointer { hb in
-            layer(x: hb.baseAddress!, inDim: H, h: &h2, wih: wih1, whh: whh1, bih: bih1, bhh: bhh1)
+            layer(x: hb.baseAddress!, inDim: H, h: &h2, wih: wih1, whh: whh1, bih: bih1, bhh: bhh1, biasRZ: biasRZ1)
         }
+    }
+
+    /// 1 行ぶんの GRU ゲート (r, z, n) と状態更新を vForce / vDSP で計算する
+    /// (バッチF §13)。数学はスカラーループと同じ:
+    ///   r = σ(gi_r + gh_r + bih_r + bhh_r), z = σ(gi_z + gh_z + bih_z + bhh_z)
+    ///   n = tanh(gi_n + bih_n + r ⊙ (gh_n + bhh_n)), h ← (1 − z) ⊙ n + z ⊙ h
+    /// (最後は n + z ⊙ (h − n) と同値変形)。中間値は新しいバッファを取らず、
+    /// gi / gh の行の中で使い終わった領域へ書く: r, z は gi の先頭 2H、
+    /// n は gi の末尾 H、h − n は gh の先頭 H (加算済みで不要になった gh_r)。
+    private static func gruGates(gi: UnsafeMutablePointer<Float>, gh: UnsafeMutablePointer<Float>,
+                                 h: UnsafeMutablePointer<Float>, hidden H: Int,
+                                 biasRZ: UnsafePointer<Float>,
+                                 bihN: UnsafePointer<Float>, bhhN: UnsafePointer<Float>) {
+        let twoH = vDSP_Length(2 * H), len = vDSP_Length(H)
+        var count2 = Int32(2 * H), count1 = Int32(H)
+        var minusOne: Float = -1, one: Float = 1
+        // r, z = σ(gi + gh + b) を gi の先頭 2H へ。
+        vDSP_vadd(gi, 1, gh, 1, gi, 1, twoH)
+        vDSP_vadd(gi, 1, biasRZ, 1, gi, 1, twoH)
+        vDSP_vsmul(gi, 1, &minusOne, gi, 1, twoH)
+        vvexpf(gi, gi, &count2)
+        vDSP_vsadd(gi, 1, &one, gi, 1, twoH)
+        vvrecf(gi, gi, &count2)
+        let r = gi, z = gi + H
+        let giN = gi + 2 * H, ghN = gh + 2 * H
+        // n = tanh(gi_n + bih_n + r ⊙ (gh_n + bhh_n)) を gi の末尾 H へ。
+        vDSP_vadd(ghN, 1, bhhN, 1, ghN, 1, len)
+        vDSP_vmul(ghN, 1, r, 1, ghN, 1, len)
+        vDSP_vadd(giN, 1, bihN, 1, giN, 1, len)
+        vDSP_vadd(giN, 1, ghN, 1, giN, 1, len)
+        vvtanhf(giN, giN, &count1)
+        // h = z ⊙ (h − n) + n。vDSP_vsub(B, A) は A − B。
+        let diff = gh
+        vDSP_vsub(giN, 1, h, 1, diff, 1, len)
+        vDSP_vma(z, 1, diff, 1, giN, 1, h, 1, len)
+    }
+
+    /// row (1 候補ぶんの logits) にバイアスを足して log-softmax を取り、
+    /// target の logprob を返す (バッチF §13)。row は作業領域として上書きする
+    /// (次のステップの gemm が beta = 0 で書き直すので問題ない)。
+    private static func logSoftmax(_ row: UnsafeMutablePointer<Float>, bias: UnsafePointer<Float>,
+                                   count: Int, target: Int) -> Float {
+        let len = vDSP_Length(count)
+        vDSP_vadd(row, 1, bias, 1, row, 1, len)
+        let picked = row[target]
+        var maxV: Float = 0
+        vDSP_maxv(row, 1, &maxV, len)
+        var negMax = -maxV
+        vDSP_vsadd(row, 1, &negMax, row, 1, len)
+        var c = Int32(count)
+        vvexpf(row, row, &c)
+        var sumExp: Float = 0
+        vDSP_sve(row, 1, &sumExp, len)
+        return picked - (maxV + logf(sumExp))
     }
 
     /// 文脈でプライミングした隠れ状態を返す (キャッシュ付き)。
@@ -156,6 +243,8 @@ final class ContextRerankScorer: @unchecked Sendable {
     func score(_ candidates: [String], context: String) -> [Float] {
         let n = candidates.count
         guard n > 0 else { return [] }
+        scoreLock.lock()
+        defer { scoreLock.unlock() }
         let H = hidden
         let (ph1, ph2) = prime(context: context)
         var h1 = [Float](repeating: 0, count: n * H)
@@ -190,6 +279,14 @@ final class ContextRerankScorer: @unchecked Sendable {
             }
             for i in 0..<n where active[i] {
                 let off = i * vocabSize
+                if usesVectorizedMath {
+                    let target = Int(ids[i][t])
+                    let vocab = vocabSize
+                    sums[i] += logits.withUnsafeMutableBufferPointer { lp in
+                        Self.logSoftmax(lp.baseAddress! + off, bias: bout, count: vocab, target: target)
+                    }
+                    continue
+                }
                 var maxV: Float = -1e30
                 for v in 0..<vocabSize { maxV = max(maxV, logits[off + v] + bout[v]) }
                 var sumExp: Float = 0
