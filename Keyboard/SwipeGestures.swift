@@ -1,4 +1,5 @@
 import Foundation
+import CoreGraphics
 
 // MARK: - スワイプジェスチャの判定 (UIKit 非依存・テスト対象)
 //
@@ -118,5 +119,38 @@ struct DeleteSwipeTracker {
         let delta = max(0, target - deletedCharacters)
         deletedCharacters += delta
         return delta
+    }
+}
+
+// MARK: - 文字キー領域の静的ヒット分割 (UIKit 非依存・テスト対象)
+//
+// 文字キー領域 (数字行〜シフト/削除行の4行、全幅) のどの点も、ちょうど1つの
+// キーに割り当てる。各キーの受け持ちは「キー面を周囲の隙間の中点まで広げた
+// ピッチセル」で、領域の外周に面するキーは領域の端まで広げる。予測や動的な
+// 拡縮はしない。KeyboardKey.point(inside:) がこの受け持ち矩形で判定するので、
+// UIKit の通常のヒットテストがそのまま隙間の点を最寄りのキーへ届ける。
+enum KeyHitTiling {
+    /// rows: 行ごとのキー面 (上の行から、行内は左から順)。area: 文字キー領域。
+    /// 戻り値は rows と同じ形の受け持ち矩形。隣接する受け持ちは境界を共有し、
+    /// CGRect.contains は右端・下端を含まないので、境界上の点も1キーに決まる。
+    static func territories(rows: [[CGRect]], area: CGRect) -> [[CGRect]] {
+        let bands = rows.map { row in (top: row.map(\.minY).min() ?? area.minY, bottom: row.map(\.maxY).max() ?? area.maxY) }
+        return rows.enumerated().map { r, row in
+            let top = r == 0 ? area.minY : (bands[r - 1].bottom + bands[r].top) / 2
+            let bottom = r == rows.count - 1 ? area.maxY : (bands[r].bottom + bands[r + 1].top) / 2
+            return row.enumerated().map { c, face in
+                let left = c == 0 ? area.minX : (row[c - 1].maxX + face.minX) / 2
+                let right = c == row.count - 1 ? area.maxX : (face.maxX + row[c + 1].minX) / 2
+                return CGRect(x: left, y: top, width: right - left, height: bottom - top)
+            }
+        }
+    }
+
+    /// 点を受け持つキーの (行, 列)。領域外なら nil。
+    static func resolve(_ point: CGPoint, in territories: [[CGRect]]) -> (row: Int, column: Int)? {
+        for (r, row) in territories.enumerated() {
+            for (c, rect) in row.enumerated() where rect.contains(point) { return (r, c) }
+        }
+        return nil
     }
 }

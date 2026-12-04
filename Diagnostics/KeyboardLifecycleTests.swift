@@ -199,4 +199,32 @@ final class KeyboardLifecycleTests: XCTestCase {
         let delete = try key("削除", controller)
         XCTAssertFalse(delete.gestureRecognizers?.contains { $0 is UILongPressGestureRecognizer } ?? false)
     }
+    /// 文字キーの隙間に触れても、静的分割で決まるキーが本番のヒット経路
+    /// (UIKit の hitTest → KeyboardKey.point(inside:)) で選ばれ、その文字が入る。
+    @MainActor
+    func testTouchInKeyGapInputsResolvedKey() throws {
+        let (controller, document) = keyboard(japanese: false)
+        let surface = try canvas(controller)
+        let q = try key("q", controller), w = try key("w", controller), a = try key("a", controller)
+        let mid = (q.frame.maxX + w.frame.minX) / 2
+        // 横の隙間 (中点の左右)、縦の隙間、左余白。
+        let probes: [(CGPoint, UIButton)] = [
+            (CGPoint(x: mid - 0.5, y: q.frame.midY), q),
+            (CGPoint(x: mid + 0.5, y: q.frame.midY), w),
+            (CGPoint(x: a.frame.midX, y: a.frame.minY - 1), a),
+            (CGPoint(x: 0.5, y: a.frame.midY), a),
+        ]
+        for (point, expected) in probes {
+            XCTAssertFalse(expected.frame.contains(point), "probe \(point) should be outside the face")
+            let hit = try XCTUnwrap(surface.hitTest(point, with: nil) as? UIButton, "\(point)")
+            XCTAssertTrue(hit === expected, "\(point) → \(hit.accessibilityIdentifier ?? "?")")
+        }
+        try XCTUnwrap(surface.hitTest(probes[0].0, with: nil) as? UIButton).sendActions(for: .touchDown)
+        try XCTUnwrap(surface.hitTest(probes[3].0, with: nil) as? UIButton).sendActions(for: .touchDown)
+        XCTAssertEqual(document.text as String, "qa")
+        // 下段 (機能キー行) は対象外: 文字キー領域の下の隙間は従来どおりどのキーでもない。
+        let z = try key("z", controller)
+        let below = CGPoint(x: z.frame.midX, y: z.frame.maxY + 1)
+        XCTAssertFalse((surface.hitTest(below, with: nil) as? UIButton)?.accessibilityIdentifier == "z")
+    }
 }

@@ -11,6 +11,13 @@ final class KeyboardKey: UIButton {
     override var isHighlighted: Bool {
         didSet { backgroundColor = isHighlighted ? pressedColor : normalColor }
     }
+    /// 文字キーの受け持ち矩形 (自身の座標系)。キー面の周囲の隙間まで含む
+    /// (KeyHitTiling)。nil のキー (下段など) は従来どおりフレームで判定する。
+    var hitArea: CGRect?
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        if let hitArea { return hitArea.contains(point) }
+        return super.point(inside: point, with: event)
+    }
 }
 
 /// キー上の水平スワイプを追跡する認識器 (カーソル移動・削除スクラブで共用)。
@@ -405,6 +412,7 @@ final class KeyboardCanvas: UIView, UIGestureRecognizerDelegate {
         deleteButton?.frame = CGRect(x: width - edge - sideWidth, y: actionY, width: sideWidth, height: rowHeights[actionRow])
         if let shiftButton { fixShadow(shiftButton) }
         if let deleteButton { fixShadow(deleteButton) }
+        applyHitTiling(width: width)
         if fontsChanged {
             let icon = UIImage.SymbolConfiguration(pointSize: font + 2, weight: .semibold)
             if symbols {
@@ -431,6 +439,22 @@ final class KeyboardCanvas: UIView, UIGestureRecognizerDelegate {
             x += w + gap
         }
         if fontsChanged { lastLayoutFont = font }
+    }
+
+    /// 文字キー領域 (4行・全幅、1行目の上端から4行目の下端まで) を隙間なく
+    /// 各キーへ割り当てる。見た目 (フレーム) は変えず、受け持ち矩形だけ設定する。
+    private func applyHitTiling(width: CGFloat) {
+        var keys = characterRows
+        if let shiftButton { keys[3].insert(shiftButton, at: 0) }
+        if let deleteButton { keys[3].append(deleteButton) }
+        let faces = keys.map { $0.map(\.frame) }
+        guard let top = faces.first?.first?.minY, let bottom = faces.last?.first?.maxY else { return }
+        let tiles = KeyHitTiling.territories(rows: faces, area: CGRect(x: 0, y: top, width: width, height: bottom - top))
+        for (row, tileRow) in zip(keys, tiles) {
+            for (key, tile) in zip(row, tileRow) {
+                key.hitArea = tile.offsetBy(dx: -key.frame.minX, dy: -key.frame.minY)
+            }
+        }
     }
 
     func updateShift(_ shifted: Bool, caps: Bool) {
