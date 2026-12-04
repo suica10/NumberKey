@@ -34,11 +34,12 @@ final class MockDocument: KeyboardDocument {
 
 final class KeyboardLifecycleTests: XCTestCase {
     @MainActor
-    private func keyboard() -> (KeyboardViewController, MockDocument) {
+    private func keyboard(japanese: Bool = true) -> (KeyboardViewController, MockDocument) {
         let controller = KeyboardViewController()
         let document = MockDocument()
         let defaults = UserDefaults(suiteName: "layout-tests-" + UUID().uuidString)!
         controller.settings = KeyboardSettings(defaults: defaults)
+        controller.settings.japanese = japanese
         controller.documentOverride = document
         controller.loadViewIfNeeded()
         controller.view.frame = CGRect(x: 0, y: 0, width: 402, height: 300)
@@ -153,5 +154,49 @@ final class KeyboardLifecycleTests: XCTestCase {
         try tapCharacter("s", controller)
         try tapCharacter("a", controller)
         XCTAssertEqual(document.text as String, "かXさ")
+    }
+    @MainActor
+    private func canvas(_ controller: KeyboardViewController) throws -> KeyboardCanvas {
+        try XCTUnwrap(descendants(controller.view).compactMap { $0 as? KeyboardCanvas }.first)
+    }
+    /// カーソル移動スワイプの開始キーの文字は、最初のカーソル移動より先に
+    /// 取り消される (認識器の track と同じ経路 handleCursorSwipe で再現)。
+    /// 組成の場合: 打鍵前の組成 (空) に戻り、最初の 1 文字ぶんの移動も効く。
+    @MainActor
+    func testCursorSwipeRetractsStartKeyBeforeFirstMoveInComposition() throws {
+        let (controller, document) = keyboard()
+        document.insertText("ABCD"); document.move(-2)
+        controller.textDidChange(nil)
+        let a = try key("a", controller)
+        a.sendActions(for: .touchDown)
+        XCTAssertEqual(document.text as String, "ABあCD")
+        let surface = try canvas(controller)
+        XCTAssertEqual(surface.handleCursorSwipe(dx: SwipeGestureMetrics.activationThreshold, dy: 0, startKey: a), .active)
+        XCTAssertEqual(document.text as String, "ABCD")
+        XCTAssertNil(document.marked)
+        XCTAssertEqual(document.cursor, 3)
+        XCTAssertEqual(surface.handleCursorSwipe(dx: SwipeGestureMetrics.cursorPointsPerCharacter * -1, dy: 0, startKey: a), .active)
+        XCTAssertEqual(document.cursor, 1)
+        XCTAssertEqual(document.text as String, "ABCD")
+    }
+    /// ホストへ直接入れた文字 (英字面) は 1 文字だけ消してから動かす。
+    @MainActor
+    func testCursorSwipeRetractsHostCharacterBeforeFirstMove() throws {
+        let (controller, document) = keyboard(japanese: false)
+        document.insertText("ABCD"); document.move(-2)
+        controller.textDidChange(nil)
+        let x = try key("x", controller)
+        x.sendActions(for: .touchDown)
+        XCTAssertEqual(document.text as String, "ABxCD")
+        XCTAssertEqual(try canvas(controller).handleCursorSwipe(dx: SwipeGestureMetrics.cursorPointsPerCharacter * 2, dy: 0, startKey: x), .active)
+        XCTAssertEqual(document.text as String, "ABCD")
+        XCTAssertEqual(document.cursor, 4)
+    }
+    /// 削除キーの長押し連続削除は廃止 (左スワイプの削除スクラブが置き換える)。
+    @MainActor
+    func testDeleteKeyHasNoLongPressRepeat() throws {
+        let (controller, _) = keyboard()
+        let delete = try key("削除", controller)
+        XCTAssertFalse(delete.gestureRecognizers?.contains { $0 is UILongPressGestureRecognizer } ?? false)
     }
 }

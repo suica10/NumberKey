@@ -91,7 +91,6 @@ final class KeyboardCanvas: UIView, UIGestureRecognizerDelegate {
     /// カーソル移動モードに入ったとき、そのタッチの touchDown で入力済みの
     /// 文字を取り消す (直前の onText 1 回ぶんを巻き戻す)。
     var onRetractText: (() -> Void)?
-    var onDeleteHold: ((UILongPressGestureRecognizer) -> Void)?
     var onCaps: (() -> Void)?
     var configureGlobe: ((UIButton) -> Void)?
     var configureSwitchKey: ((UIButton) -> Void)?
@@ -139,29 +138,33 @@ final class KeyboardCanvas: UIView, UIGestureRecognizerDelegate {
         recognizer.delegate = self
         recognizer.track = { [weak self] dx, dy in
             guard let self else { return .failed }
-            let steps = self.cursorTracker.update(dx: dx, dy: dy)
-            switch self.cursorTracker.state {
-            case .pending: return .undecided
-            case .failed: return .failed
-            case .stopped: return .finished
-            case .moving:
-                if steps != 0 { self.onCursorMove?(steps) }
-                return .active
-            }
+            return self.handleCursorSwipe(dx: dx, dy: dy, startKey: self.cursorSwipe.trackedView)
         }
-        recognizer.onRecognize = { [weak self] in
-            // カーソル移動モードに入ったら、押していたキーの文字を取り消す。
-            guard let self else { return }
-            self.hidePopup()
-            if let view = self.cursorSwipe.trackedView,
-               self.lastCommittedOnDownKey == ObjectIdentifier(view) {
-                self.lastCommittedOnDownKey = nil
-                self.onRetractText?()
-            }
-        }
+        recognizer.onRecognize = { [weak self] in self?.hidePopup() }
         recognizer.onReset = { [weak self] in self?.cursorTracker = CursorSwipeTracker() }
         return recognizer
     }()
+    /// カーソル移動スワイプの移動量 1 回ぶんを処理する (認識器の track の本体)。
+    /// カーソル移動モードに入った最初の更新では、カーソルを動かす「前に」
+    /// 開始キーの touchDown で入力済みの文字を取り消す。先に動かすと VC の
+    /// 打鍵通し番号が進み、取り消しが「後続の打鍵あり」と判定されて効かない。
+    /// 最初の更新の移動量も捨てずに、取り消し後の状態へ適用する。
+    func handleCursorSwipe(dx: Double, dy: Double, startKey: UIView?) -> KeySwipeGestureRecognizer.Outcome {
+        let wasPending = cursorTracker.state == .pending
+        let steps = cursorTracker.update(dx: dx, dy: dy)
+        switch cursorTracker.state {
+        case .pending: return .undecided
+        case .failed: return .failed
+        case .stopped: return .finished
+        case .moving:
+            if wasPending, let startKey, lastCommittedOnDownKey == ObjectIdentifier(startKey) {
+                lastCommittedOnDownKey = nil
+                onRetractText?()
+            }
+            if steps != 0 { onCursorMove?(steps) }
+            return .active
+        }
+    }
     private lazy var deleteSwipe: KeySwipeGestureRecognizer = {
         let recognizer = KeySwipeGestureRecognizer(target: nil, action: nil)
         recognizer.delegate = self
@@ -262,7 +265,6 @@ final class KeyboardCanvas: UIView, UIGestureRecognizerDelegate {
         deleteButton = makeKey("") { [weak self] in self?.onAction?(.delete) }
         deleteButton?.setImage(UIImage(systemName: "delete.left.fill"), for: .normal)
         deleteButton?.accessibilityLabel = "削除"
-        deleteButton?.addGestureRecognizer(UILongPressGestureRecognizer(target: self, action: #selector(deleteHold(_:))))
         let symbolsKey = makeKey(symbols ? "ABC" : "123") { [weak self] in self?.onAction?(.symbols) }
         symbolsKey.accessibilityLabel = symbols ? "英字配列" : "数字と記号"
         configureMenu?(symbolsKey)
@@ -485,7 +487,6 @@ final class KeyboardCanvas: UIView, UIGestureRecognizerDelegate {
     }
     private func hidePopup() { popup?.removeFromSuperview(); popup = nil }
     @objc private func doubleShift(_ g: UITapGestureRecognizer) { onCaps?() }
-    @objc private func deleteHold(_ g: UILongPressGestureRecognizer) { onDeleteHold?(g) }
     @objc private func returnHold(_ g: UILongPressGestureRecognizer) {
         if g.state == .began { onAction?(.paste) }
     }

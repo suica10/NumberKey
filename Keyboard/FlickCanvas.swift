@@ -7,7 +7,6 @@ import UIKit
 protocol KeyboardSurface: UIView {
     var onText: ((String) -> Void)? { get set }
     var onAction: ((KeyboardAction) -> Void)? { get set }
-    var onDeleteHold: ((UILongPressGestureRecognizer) -> Void)? { get set }
     var configureGlobe: ((UIButton) -> Void)? { get set }
     var configureSwitchKey: ((UIButton) -> Void)? { get set }
     var configureMenu: ((UIButton) -> Void)? { get set }
