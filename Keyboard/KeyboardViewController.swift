@@ -544,7 +544,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         phraseCloseButton.addAction(UIAction { [weak self] _ in self?.hidePhrasePicker() }, for: .touchUpInside)
         phrasePanel.addSubview(phraseCloseButton)
         phraseStack.axis = .vertical
-        phraseStack.spacing = 6
+        phraseStack.spacing = PanelLayout.rowSpacing
         phraseStack.translatesAutoresizingMaskIntoConstraints = false
         phraseScroll.addSubview(phraseStack)
         NSLayoutConstraint.activate([
@@ -581,7 +581,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         clipboardCloseButton.addAction(UIAction { [weak self] _ in self?.hideClipboardPanel() }, for: .touchUpInside)
         clipboardPanel.addSubview(clipboardCloseButton)
         clipboardStack.axis = .vertical
-        clipboardStack.spacing = 6
+        clipboardStack.spacing = PanelLayout.rowSpacing
         clipboardStack.translatesAutoresizingMaskIntoConstraints = false
         clipboardScroll.addSubview(clipboardStack)
         NSLayoutConstraint.activate([
@@ -713,23 +713,23 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         let candidateHeight = currentCandidateHeight
         var capturePanelHeight: CGFloat = 0
         if isCapturing {
-            let budget = UIScreen.main.bounds.height * 0.62
-            capturePanelHeight = max(150, budget - candidateHeight - keysHeight)
+            capturePanelHeight = PanelLayout.capturePanelHeight(screenHeight: UIScreen.main.bounds.height,
+                                                                candidateHeight: candidateHeight, keysHeight: keysHeight)
         }
         var phrasePanelHeight: CGFloat = 0
         if isPicking && !isCapturing {
-            let budget = UIScreen.main.bounds.height * 0.62
-            phrasePanelHeight = max(200, budget - candidateHeight - keysHeight)
+            phrasePanelHeight = PanelLayout.phrasePanelHeight(screenHeight: UIScreen.main.bounds.height,
+                                                              candidateHeight: candidateHeight, keysHeight: keysHeight)
         }
         var clipboardPanelHeight: CGFloat = 0
         if isClipboardPicking && !isCapturing && !isPicking {
-            let budget = UIScreen.main.bounds.height * 0.62
-            clipboardPanelHeight = max(200, budget - candidateHeight - keysHeight)
+            clipboardPanelHeight = PanelLayout.clipboardPanelHeight(screenHeight: UIScreen.main.bounds.height,
+                                                                    candidateHeight: candidateHeight, keysHeight: keysHeight)
         }
         var emojiPanelHeight: CGFloat = 0
         if isEmojiPicking && !isCapturing && !isPicking && !isClipboardPicking {
-            let budget = UIScreen.main.bounds.height * 0.62
-            emojiPanelHeight = max(200, budget - candidateHeight - keysHeight)
+            emojiPanelHeight = PanelLayout.emojiPanelHeight(screenHeight: UIScreen.main.bounds.height,
+                                                            candidateHeight: candidateHeight, keysHeight: keysHeight)
         }
         let topHeight = capturePanelHeight + phrasePanelHeight + clipboardPanelHeight + emojiPanelHeight
         let perfHeight: CGFloat = (PerfProbe.enabled && topHeight == 0) ? 16 : 0
@@ -2914,7 +2914,7 @@ private final class PhraseRowView: UIView, UIGestureRecognizerDelegate {
         card.translatesAutoresizingMaskIntoConstraints = false
         deleteButton.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
-            heightAnchor.constraint(greaterThanOrEqualToConstant: 52),
+            heightAnchor.constraint(greaterThanOrEqualToConstant: PanelLayout.rowMinHeight),
             card.leadingAnchor.constraint(equalTo: leadingAnchor),
             card.topAnchor.constraint(equalTo: topAnchor),
             card.bottomAnchor.constraint(equalTo: bottomAnchor),
