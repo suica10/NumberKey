@@ -369,6 +369,12 @@ final class KeyboardCanvas: UIView, UIGestureRecognizerDelegate {
             + rowGap(width: width) * (rowCount - 1) + 7
     }
 
+    /// 下段（スペースキーの段）の上端。layoutSubviews の文字行の積み上げ
+    /// （上端 3 から数字行＋本体行3つ、各行の後に行間）と同じ式（バッチI 改訂）。
+    func bottomRowTop(width: CGFloat) -> CGFloat {
+        3 + auxKeyHeight(width: width) + mainKeyHeight(width: width) * 3 + rowGap(width: width) * 4
+    }
+
     private var lastLayoutFont: CGFloat = -1
 
     override func layoutSubviews() {

@@ -16,6 +16,9 @@ protocol KeyboardSurface: UIView {
     func setJapaneseMode(_ japanese: Bool)
     func setComposing(_ composing: Bool)
     func preferredHeight(width: CGFloat) -> CGFloat
+    /// 下段（スペースキーの段）の上端（自身の座標系）。定型文・クリップ
+    /// ボードの重ね表示の下端をここにそろえる（バッチI 改訂）。
+    func bottomRowTop(width: CGFloat) -> CGFloat
 }
 
 extension KeyboardCanvas: KeyboardSurface {}
@@ -298,6 +301,12 @@ final class FlickCanvas: UIView, KeyboardSurface {
         // わ・、 の下セル省略で収める (FlickPopupGeometry 参照)。
         // QWERTY 面の高さには影響しない。
         FlickPopupGeometry.preferredHeight(rowHeight: rowHeight(width: width), rowGap: rowGap(width: width))
+    }
+
+    /// フリック面には QWERTY の下段に当たる独立の段が無いので、グリッドの
+    /// 最下段（ABC/゛゜/わ/、 の段）の上端を下段の上端とする（バッチI 改訂）。
+    func bottomRowTop(width: CGFloat) -> CGFloat {
+        (rowHeight(width: width) + rowGap(width: width)) * 3
     }
 
     override func layoutSubviews() {

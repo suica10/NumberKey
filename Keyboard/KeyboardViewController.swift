@@ -693,6 +693,10 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         var phrasePanelHeight: CGFloat
         var clipboardPanelHeight: CGFloat
         var emojiPanelHeight: CGFloat
+        /// 定型文・クリップボードの重ね表示の配置（どちらも出ていなければ nil）。
+        var overlay: PanelOverlayPlacement?
+        /// 通常の上端より上に足す高さ（重ね表示のはみ出し分）。
+        var overlayTop: CGFloat
         var topHeight: CGFloat
         var perfHeight: CGFloat
         var candidateHeight: CGFloat
@@ -731,13 +735,23 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
             emojiPanelHeight = PanelLayout.emojiPanelHeight(screenHeight: UIScreen.main.bounds.height,
                                                             candidateHeight: candidateHeight, keysHeight: keysHeight)
         }
-        let topHeight = capturePanelHeight + phrasePanelHeight + clipboardPanelHeight + emojiPanelHeight
-        let perfHeight: CGFloat = (PerfProbe.enabled && topHeight == 0) ? 16 : 0
-        let totalHeight = topHeight + perfHeight + candidateHeight + keysHeight
+        // 定型文・クリップボードは帯ではなくキー面への重ね表示（バッチI 改訂）。
+        // 帯（topHeight）に含めず、はみ出し分だけ上に足す。
+        let overlayPanelHeight = phrasePanelHeight + clipboardPanelHeight
+        let overlay: PanelOverlayPlacement? = overlayPanelHeight > 0
+            ? PanelLayout.overlayPlacement(panelHeight: overlayPanelHeight, candidateHeight: candidateHeight,
+                                           keysHeight: keysHeight,
+                                           bottomRowTop: activeSurface.bottomRowTop(width: width))
+            : nil
+        let overlayTop = overlay?.extraTop ?? 0
+        let topHeight = capturePanelHeight + emojiPanelHeight
+        let perfHeight: CGFloat = (PerfProbe.enabled && topHeight == 0 && overlay == nil) ? 16 : 0
+        let totalHeight = topHeight + overlayTop + perfHeight + candidateHeight + keysHeight
         return LayoutMetrics(capturePanelHeight: capturePanelHeight,
                              phrasePanelHeight: phrasePanelHeight,
                              clipboardPanelHeight: clipboardPanelHeight,
                              emojiPanelHeight: emojiPanelHeight,
+                             overlay: overlay, overlayTop: overlayTop,
                              topHeight: topHeight, perfHeight: perfHeight,
                              candidateHeight: candidateHeight, keysHeight: keysHeight,
                              totalHeight: totalHeight)
@@ -804,12 +818,16 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
             captureButtonRow.frame = CGRect(x: 12, y: max(30, panelHeight - 50), width: max(0, panelWidth - 24), height: 42)
             captureDisplay.frame = CGRect(x: 12, y: 30, width: max(0, panelWidth - 24), height: max(0, panelHeight - 30 - 56))
         }
-        let phrasePanelHeight = metrics.phrasePanelHeight
         phrasePanel.isHidden = !isPicking
         if isPicking && !isCapturing {
             phrasePanel.backgroundColor = currentPalette.panelBackground.uiColor
             phrasePanel.layer.borderColor = currentPalette.panelBorder.uiColor.cgColor
-            phrasePanel.frame = CGRect(x: 8, y: 6, width: max(0, width - 16), height: max(0, phrasePanelHeight - 12))
+            // 重ね表示: 下端を下段（スペースキーの段）の上端にそろえ、キー面と
+            // 候補バーより手前に出す（重なった所でも行をタップできる）。
+            let placement = metrics.overlay
+            phrasePanel.frame = CGRect(x: 8, y: placement?.panelY ?? 0, width: max(0, width - 16),
+                                     height: placement?.panelHeight ?? 0)
+            view.bringSubviewToFront(phrasePanel)
             let panelWidth = phrasePanel.bounds.width
             let panelHeight = phrasePanel.bounds.height
             phraseTitle.frame = CGRect(x: 12, y: 10, width: 200, height: 28)
@@ -822,12 +840,15 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
             phraseAddButton.isHidden = !premiumFeaturesEnabled
             phraseReorderToggle.isHidden = !premiumFeaturesEnabled
         }
-        let clipboardPanelHeight = metrics.clipboardPanelHeight
         clipboardPanel.isHidden = !isClipboardPicking
         if isClipboardPicking && !isCapturing && !isPicking {
             clipboardPanel.backgroundColor = currentPalette.panelBackground.uiColor
             clipboardPanel.layer.borderColor = currentPalette.panelBorder.uiColor.cgColor
-            clipboardPanel.frame = CGRect(x: 8, y: 6, width: max(0, width - 16), height: max(0, clipboardPanelHeight - 12))
+            // 重ね表示（定型文パネルと同じ配置）。
+            let placement = metrics.overlay
+            clipboardPanel.frame = CGRect(x: 8, y: placement?.panelY ?? 0, width: max(0, width - 16),
+                                     height: placement?.panelHeight ?? 0)
+            view.bringSubviewToFront(clipboardPanel)
             let panelWidth = clipboardPanel.bounds.width
             let panelHeight = clipboardPanel.bounds.height
             clipboardTitle.frame = CGRect(x: 12, y: 10, width: 200, height: 28)
@@ -865,15 +886,18 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         // 日本語モードでは予測の有無によらず下段の枠も予約する)。
         // 英語モードでは下段が無く、その分は candidateHeight に含まれない。
         candidateStrip.isHidden = false
-        candidateStrip.frame = CGRect(x: 0, y: topHeight + perfHeight, width: width, height: candidateStripHeight)
+        // 重ね表示のはみ出し分（overlayTop）だけ下げる。キーボードの下端から
+        // 見た候補バーとキー面の位置は、パネルの開閉で変わらない。
+        let stripTop = topHeight + metrics.overlayTop + perfHeight
+        candidateStrip.frame = CGRect(x: 0, y: stripTop, width: width, height: candidateStripHeight)
         let predictionHeight = candidateHeight - candidateStripHeight
         predictionStrip.isHidden = !isJapanese
-        predictionStrip.frame = CGRect(x: 0, y: topHeight + perfHeight + candidateStripHeight,
+        predictionStrip.frame = CGRect(x: 0, y: stripTop + candidateStripHeight,
                                        width: width, height: predictionHeight)
         // ペーストボタンは候補帯の子。帯のフレームが決まった後に
         // 表示可否と右端配置を合わせる（build 95）。
         updatePasteButton()
-        let canvasFrame = CGRect(x: 0, y: topHeight + perfHeight + candidateHeight, width: width, height: keysHeight)
+        let canvasFrame = CGRect(x: 0, y: stripTop + candidateHeight, width: width, height: keysHeight)
         canvas.frame = canvasFrame
         flickCanvas.frame = canvasFrame
         // 要求高さは関数の先頭で metrics.totalHeight に公開済み。
