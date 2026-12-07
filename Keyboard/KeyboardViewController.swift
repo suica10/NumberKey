@@ -735,16 +735,18 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
             emojiPanelHeight = PanelLayout.emojiPanelHeight(screenHeight: UIScreen.main.bounds.height,
                                                             candidateHeight: candidateHeight, keysHeight: keysHeight)
         }
-        // 定型文・クリップボードは帯ではなくキー面への重ね表示（バッチI 改訂）。
-        // 帯（topHeight）に含めず、はみ出し分だけ上に足す。
-        let overlayPanelHeight = phrasePanelHeight + clipboardPanelHeight
+        // 定型文・クリップボード・絵文字は帯ではなくキー面への重ね表示
+        // （バッチI 改訂／amendment 2 で絵文字も同じ配置に）。帯（topHeight）に
+        // 含めず、はみ出し分だけ上に足す。3 パネルは排他で高さは高々 1 つが非 0 の
+        // ため、合計＝出ているパネルの高さになる（絵文字は高さ据え置き＝+116 なし）。
+        let overlayPanelHeight = phrasePanelHeight + clipboardPanelHeight + emojiPanelHeight
         let overlay: PanelOverlayPlacement? = overlayPanelHeight > 0
             ? PanelLayout.overlayPlacement(panelHeight: overlayPanelHeight, candidateHeight: candidateHeight,
                                            keysHeight: keysHeight,
                                            bottomRowTop: activeSurface.bottomRowTop(width: width))
             : nil
         let overlayTop = overlay?.extraTop ?? 0
-        let topHeight = capturePanelHeight + emojiPanelHeight
+        let topHeight = capturePanelHeight
         let perfHeight: CGFloat = (PerfProbe.enabled && topHeight == 0 && overlay == nil) ? 16 : 0
         let totalHeight = topHeight + overlayTop + perfHeight + candidateHeight + keysHeight
         return LayoutMetrics(capturePanelHeight: capturePanelHeight,
@@ -858,12 +860,17 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
             // 有料機能が無効な間は全削除も履歴機能の一部として隠す。
             clipboardClearButton.isHidden = !premiumFeaturesEnabled
         }
-        let emojiPanelHeight = metrics.emojiPanelHeight
         emojiPanel.isHidden = !isEmojiPicking
         if isEmojiPicking && !isCapturing && !isPicking && !isClipboardPicking {
             emojiPanel.backgroundColor = currentPalette.panelBackground.uiColor
             emojiPanel.layer.borderColor = currentPalette.panelBorder.uiColor.cgColor
-            emojiPanel.frame = CGRect(x: 8, y: 6, width: max(0, width - 16), height: max(0, emojiPanelHeight - 12))
+            // 重ね表示（定型文・クリップボードと同じ配置。高さは据え置き）。
+            // 下端を下段（スペースキーの段）の上端にそろえ、キー面と候補バーより
+            // 手前に出す（重なった所でも絵文字をタップできる）。
+            let placement = metrics.overlay
+            emojiPanel.frame = CGRect(x: 8, y: placement?.panelY ?? 0, width: max(0, width - 16),
+                                      height: placement?.panelHeight ?? 0)
+            view.bringSubviewToFront(emojiPanel)
             let panelWidth = emojiPanel.bounds.width
             let panelHeight = emojiPanel.bounds.height
             emojiTitle.frame = CGRect(x: 12, y: 10, width: 200, height: 28)

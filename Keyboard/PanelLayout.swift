@@ -45,11 +45,12 @@ enum PanelLayout {
     }
 }
 
-/// 定型文・クリップボードのパネルの重ね表示（バッチI 改訂）。
-/// パネルはキー面の上に重ねて描き、下端を下段（スペースキーの段）の
-/// 上端にそろえて、そこから上へバッチI の高さで伸ばす。キーと候補バーは
-/// 動かない。キーボード全体の高さは、パネルが通常の上端より上へはみ出す
-/// 分だけ増える（収まれば増えない）。
+/// 定型文・クリップボード・絵文字のパネルの重ね表示（バッチI 改訂／
+/// amendment 2 で絵文字も同じ配置に）。パネルはキー面の上に重ねて描き、
+/// 下端を下段（スペースキーの段）の上端にそろえて、そこから上へパネル高さで
+/// 伸ばす。キーと候補バーは動かない。キーボード全体の高さは、パネルが通常の
+/// 上端より上へはみ出す分だけ増える（収まれば増えない）。パネル高さの式は
+/// パネルごと（絵文字は据え置き＝+116 なし）で、本配置は高さに依らず共通。
 struct PanelOverlayPlacement: Equatable {
     /// 通常の上端より上に足す高さ（はみ出し分。収まれば 0）。
     var extraTop: CGFloat
@@ -67,7 +68,7 @@ extension PanelLayout {
     static let panelVerticalInset: CGFloat = 12
 
     /// - Parameters:
-    ///   - panelHeight: バッチI のパネル高さ（phrasePanelHeight / clipboardPanelHeight）。
+    ///   - panelHeight: パネル高さ（phrasePanelHeight / clipboardPanelHeight / emojiPanelHeight）。
     ///   - candidateHeight: 候補バー（二段の合計）の高さ。
     ///   - keysHeight: キー面の高さ。
     ///   - bottomRowTop: キー面の座標での下段（スペースキーの段）の上端。
