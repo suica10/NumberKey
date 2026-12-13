@@ -138,6 +138,10 @@ final class KeyboardCanvas: UIView, UIGestureRecognizerDelegate {
     /// タッチのキーがこれと同じときだけ取り消す (touchUpInside で確定する
     /// 長押しメニュー付きの数字キーは、キャンセルで入力されないので取り消さない)。
     private var lastCommittedOnDownKey: ObjectIdentifier?
+    /// 連打中 (直近の文字キー touchDown 確定から 300 ms 未満) のカーソル移動スワイプ抑止ゲート。
+    private var cursorSwipeGate = CursorSwipeTypingGate()
+    /// 時刻取得 (テストから決定的に注入可能)。既定は単調増加のシステム稼働時間。
+    var swipeClock: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     private var cursorTracker = CursorSwipeTracker()
     private var deleteTracker = DeleteSwipeTracker()
     private lazy var cursorSwipe: KeySwipeGestureRecognizer = {
@@ -190,12 +194,26 @@ final class KeyboardCanvas: UIView, UIGestureRecognizerDelegate {
         return recognizer
     }()
 
+    /// 新しい文字キータッチ開始時にカーソル移動スワイプを許可するかを判定し、
+    /// そのタッチ用の `cursorTracker` を準備する。
+    /// 連打ウィンドウ (< 300 ms) 内ならトラッカーを最初から `.failed` にして
+    /// false を返す (そのタッチは終了まで通常のキー入力のまま)。
+    @discardableResult
+    func prepareCursorSwipeForTouch(at time: TimeInterval? = nil) -> Bool {
+        let now = time ?? swipeClock()
+        cursorTracker = cursorSwipeGate.makeTracker(at: now)
+        return cursorTracker.state == .pending
+    }
+
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
         guard let recognizer = gestureRecognizer as? KeySwipeGestureRecognizer else { return true }
         // 追跡中は別の指も受け取る (連打で未判定のスワイプを失敗させるため)。
         if recognizer.isTracking { return true }
         guard let view = touch.view else { return false }
-        if recognizer === cursorSwipe { return !symbols && characterKeys.contains(ObjectIdentifier(view)) }
+        if recognizer === cursorSwipe {
+            guard !symbols && characterKeys.contains(ObjectIdentifier(view)) else { return false }
+            return prepareCursorSwipeForTouch()
+        }
         if recognizer === deleteSwipe { return view === deleteButton }
         return true
     }
@@ -239,7 +257,11 @@ final class KeyboardCanvas: UIView, UIGestureRecognizerDelegate {
                 // 「文字が抜ける」の主因)。長押しメニュー付きの数字キーだけは
                 // メニュー選択と二重入力にならないよう従来のまま。
                 let commitsOnDown = alternates[text] == nil
-                let button = makeKey(text, commitOnDown: commitsOnDown) { [weak self] in self?.onText?(text) }
+                let button = makeKey(text, commitOnDown: commitsOnDown) { [weak self] in
+                    guard let self else { return }
+                    if commitsOnDown { self.cursorSwipeGate.recordCommit(at: self.swipeClock()) }
+                    self.onText?(text)
+                }
                 characterKeys.insert(ObjectIdentifier(button))
                 let id = ObjectIdentifier(button)
                 button.addAction(UIAction { [weak self] _ in
@@ -261,7 +283,13 @@ final class KeyboardCanvas: UIView, UIGestureRecognizerDelegate {
         // 無くなって空いた枠)。文字キーなので touchDown で確定させる。
         // 値 "¥" は VC 側で日本語モード時に ￥ へ全角化される。
         shiftButton = makeKey(symbols ? (japanese ? "￥" : "¥") : "", commitOnDown: symbols) { [weak self] in
-            if symbols { self?.onText?("¥") } else { self?.onAction?(.shift) }
+            guard let self else { return }
+            if symbols {
+                self.cursorSwipeGate.recordCommit(at: self.swipeClock())
+                self.onText?("¥")
+            } else {
+                self.onAction?(.shift)
+            }
         }
         shiftButton?.accessibilityLabel = symbols ? "円記号" : "シフト"
         if !symbols {
@@ -292,9 +320,17 @@ final class KeyboardCanvas: UIView, UIGestureRecognizerDelegate {
         }
         let space = makeKey(japanese ? "日本語" : "space") { [weak self] in self?.onAction?(.space) }
         configureSpaceMenu?(space)
-        let comma = makeKey(japanese ? "、" : ",", commitOnDown: true) { [weak self] in self?.onText?(japanese ? "、" : ",") }
+        let comma = makeKey(japanese ? "、" : ",", commitOnDown: true) { [weak self] in
+            guard let self else { return }
+            self.cursorSwipeGate.recordCommit(at: self.swipeClock())
+            self.onText?(japanese ? "、" : ",")
+        }
         comma.accessibilityLabel = japanese ? "読点" : "comma"
-        let period = makeKey(japanese ? "。" : ".", commitOnDown: true) { [weak self] in self?.onText?(japanese ? "。" : ".") }
+        let period = makeKey(japanese ? "。" : ".", commitOnDown: true) { [weak self] in
+            guard let self else { return }
+            self.cursorSwipeGate.recordCommit(at: self.swipeClock())
+            self.onText?(japanese ? "。" : ".")
+        }
         period.accessibilityLabel = japanese ? "句点" : "period"
         let enter = makeKey("return") { [weak self] in self?.onAction?(.enter) }
         enter.accessibilityLabel = "改行"

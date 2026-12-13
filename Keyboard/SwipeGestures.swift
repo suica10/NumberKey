@@ -16,6 +16,42 @@ enum SwipeGestureMetrics {
     static let cursorPointsPerCharacter = 10.0
     /// 削除スクラブで 1 文字ぶんに当たる左方向の移動量 (pt)。
     static let deletePointsPerCharacter = 12.0
+    /// 直前の文字キー確定からこの時間 (秒) 未満に始まったタッチでは
+    /// カーソル移動スワイプを無効にする (連打中の指のぶれによる誤発動防止)。
+    static let cursorSwipeTypingBurstWindow: TimeInterval = 0.3
+}
+
+/// 連打中のカーソル移動スワイプ抑止ゲート。
+/// 文字キーの touchDown 確定時刻を記憶し、新しいタッチ開始時刻が
+/// `suppressionWindow` (既定 300 ms) 未満なら、そのタッチ全体で
+/// カーソル移動スワイプを無効と判定する。
+struct CursorSwipeTypingGate {
+    private(set) var lastCommitTime: TimeInterval?
+    let suppressionWindow: TimeInterval
+
+    init(suppressionWindow: TimeInterval = SwipeGestureMetrics.cursorSwipeTypingBurstWindow) {
+        self.suppressionWindow = suppressionWindow
+    }
+
+    /// 文字キーが touchDown で確定した時刻を記録する。
+    mutating func recordCommit(at time: TimeInterval) {
+        lastCommitTime = time
+    }
+
+    /// 指定時刻に始まる新しいタッチでカーソル移動スワイプを許可するか。
+    /// まだ確定履歴が無い、または直前確定から `suppressionWindow` 以上
+    /// 経過していれば true。
+    func allowsSwipe(at touchStartTime: TimeInterval) -> Bool {
+        guard let lastCommitTime else { return true }
+        return touchStartTime >= lastCommitTime + suppressionWindow
+    }
+
+    /// 指定時刻に始まるタッチ用の `CursorSwipeTracker` を生成する。
+    /// 抑止ウィンドウ内なら最初から無効化 (`.failed`) したトラッカーを返し、
+    /// そのタッチは終了までカーソル移動モードに入らない。
+    func makeTracker(at touchStartTime: TimeInterval) -> CursorSwipeTracker {
+        CursorSwipeTracker(enabled: allowsSwipe(at: touchStartTime))
+    }
 }
 
 /// 文字キー上の左右スワイプによるカーソル移動の追跡。
@@ -39,9 +75,13 @@ struct CursorSwipeTracker {
     let pointsPerCharacter: Double
 
     init(threshold: Double = SwipeGestureMetrics.activationThreshold,
-         pointsPerCharacter: Double = SwipeGestureMetrics.cursorPointsPerCharacter) {
+         pointsPerCharacter: Double = SwipeGestureMetrics.cursorPointsPerCharacter,
+         enabled: Bool = true) {
         self.threshold = threshold
         self.pointsPerCharacter = pointsPerCharacter
+        if !enabled {
+            self.state = .failed
+        }
     }
 
     /// 開始点からの移動量 (dx: 右が正, dy: 下が正) を受け取り、今回動かす

@@ -104,5 +104,63 @@ final class SwipeGestureTests: XCTestCase {
     func testChosenConstantsAreInSpecifiedRanges() {
         XCTAssertTrue((8.0...12.0).contains(SwipeGestureMetrics.cursorPointsPerCharacter))
         XCTAssertTrue((10.0...14.0).contains(SwipeGestureMetrics.deletePointsPerCharacter))
+        XCTAssertEqual(SwipeGestureMetrics.cursorSwipeTypingBurstWindow, 0.3, accuracy: 1e-9)
+    }
+
+    // MARK: - 連打中のカーソル移動スワイプ抑止ゲート (Batch J)
+
+    func testFirstTouchWithoutPriorCommitCanEnterCursorMode() {
+        let gate = CursorSwipeTypingGate()
+        XCTAssertTrue(gate.allowsSwipe(at: 10.0))
+        var tracker = gate.makeTracker(at: 10.0)
+        XCTAssertEqual(tracker.update(dx: SwipeGestureMetrics.activationThreshold, dy: 0), 1)
+        XCTAssertEqual(tracker.state, .moving)
+    }
+
+    func testTouchWithinTypingBurstWindowCannotEnterCursorMode() {
+        var gate = CursorSwipeTypingGate()
+        gate.recordCommit(at: 10.0)
+        // 300 ms 未満に始まったタッチは大きく横に動かしてもカーソル移動に入らない。
+        let touchStart = 10.0 + SwipeGestureMetrics.cursorSwipeTypingBurstWindow - 0.001
+        XCTAssertFalse(gate.allowsSwipe(at: touchStart))
+        var tracker = gate.makeTracker(at: touchStart)
+        XCTAssertEqual(tracker.state, .failed)
+        XCTAssertEqual(tracker.update(dx: step * 10, dy: 0), 0)
+        XCTAssertEqual(tracker.update(dx: -step * 10, dy: 0), 0)
+        XCTAssertEqual(tracker.state, .failed)
+        XCTAssertEqual(tracker.movedCharacters, 0)
+    }
+
+    func testTouchAtOrAfterTypingBurstWindowEntersCursorMode() {
+        var gate = CursorSwipeTypingGate()
+        // 二進浮動小数で t1 - t0 がわずかに 0.3 を下回り得る値 (1.1 + 0.3) でも
+        // 境界ちょうど (300 ms) は許可されること。
+        let commitTime = 1.1
+        gate.recordCommit(at: commitTime)
+        let boundary = commitTime + SwipeGestureMetrics.cursorSwipeTypingBurstWindow
+        XCTAssertTrue(gate.allowsSwipe(at: boundary))
+        var tracker = gate.makeTracker(at: boundary)
+        XCTAssertEqual(tracker.update(dx: step * 2, dy: 0), 2)
+        XCTAssertEqual(tracker.state, .moving)
+    }
+
+    func testGateIsPerTouchAndRecoversAfterWindow() {
+        var gate = CursorSwipeTypingGate()
+        // 1 打目: 確定
+        gate.recordCommit(at: 10.0)
+        // 2 打目 (100 ms 後): ゲートにより無効化され、自身の確定で時刻が更新される。
+        XCTAssertFalse(gate.allowsSwipe(at: 10.1))
+        var gatedTracker = gate.makeTracker(at: 10.1)
+        gate.recordCommit(at: 10.1)
+        XCTAssertEqual(gatedTracker.update(dx: step * 8, dy: 0), 0)
+        XCTAssertEqual(gatedTracker.state, .failed)
+        // 2 打目の確定から 300 ms 以上経過した 3 打目では再びカーソル移動できる。
+        let nextStart = 10.1 + SwipeGestureMetrics.cursorSwipeTypingBurstWindow
+        XCTAssertTrue(gate.allowsSwipe(at: nextStart))
+        var allowedTracker = gate.makeTracker(at: nextStart)
+        // 3 打目自身の touchDown 確定が直後に記録されても、すでに開始済みの 3 打目は影響されない。
+        gate.recordCommit(at: nextStart)
+        XCTAssertEqual(allowedTracker.update(dx: step * 3, dy: 0), 3)
+        XCTAssertEqual(allowedTracker.state, .moving)
     }
 }

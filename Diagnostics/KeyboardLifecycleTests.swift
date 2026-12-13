@@ -192,6 +192,51 @@ final class KeyboardLifecycleTests: XCTestCase {
         XCTAssertEqual(document.text as String, "ABCD")
         XCTAssertEqual(document.cursor, 4)
     }
+    /// 連打中のカーソル移動スワイプ抑止ゲート (Batch J):
+    /// (1) 直前確定から 300 ms 未満で始まったタッチは大きく横に動かしてもカーソル移動に入らず文字も取り消されない。
+    /// (2) 300 ms 以上経過して始まったタッチは従来どおり取り消し＋カーソル移動する。
+    /// (3) 初回タッチ (直前確定なし) はカーソル移動に入れる。
+    /// (4) ゲートはタッチ単位で、抑止されたタッチが次タッチを無効化し続けない。
+    @MainActor
+    func testCursorSwipeTypingBurstGatePerTouchAndRetraction() throws {
+        let (controller, document) = keyboard(japanese: false)
+        document.insertText("ABCD"); document.move(-2)
+        controller.textDidChange(nil)
+        let surface = try canvas(controller)
+        var now: TimeInterval = 10.0
+        surface.swipeClock = { now }
+
+        let a = try key("a", controller)
+        let s = try key("s", controller)
+        let d = try key("d", controller)
+
+        // (3) 初回タッチ (確定履歴なし): スワイプ許可 → 取り消し＋カーソル移動
+        XCTAssertTrue(surface.prepareCursorSwipeForTouch())
+        a.sendActions(for: .touchDown)
+        XCTAssertEqual(document.text as String, "ABaCD")
+        XCTAssertEqual(surface.handleCursorSwipe(dx: SwipeGestureMetrics.cursorPointsPerCharacter, dy: 0, startKey: a), .active)
+        XCTAssertEqual(document.text as String, "ABCD")
+        XCTAssertEqual(document.cursor, 3)
+
+        // (1) 直前確定 (t=10.0) から 150 ms (< 300 ms): スワイプ抑止 → 大きく横に動かしても取り消されない
+        now = 10.15
+        XCTAssertFalse(surface.prepareCursorSwipeForTouch())
+        s.sendActions(for: .touchDown)
+        XCTAssertEqual(document.text as String, "ABCsD")
+        XCTAssertEqual(document.cursor, 4)
+        XCTAssertEqual(surface.handleCursorSwipe(dx: SwipeGestureMetrics.cursorPointsPerCharacter * 8, dy: 0, startKey: s), .failed)
+        XCTAssertEqual(document.text as String, "ABCsD")
+        XCTAssertEqual(document.cursor, 4)
+
+        // (2)(4) 抑止されたタッチの確定 (t=10.15) から 300 ms 経過: 再びスワイプ許可 → 取り消し＋カーソル移動
+        now = 10.15 + SwipeGestureMetrics.cursorSwipeTypingBurstWindow
+        XCTAssertTrue(surface.prepareCursorSwipeForTouch())
+        d.sendActions(for: .touchDown)
+        XCTAssertEqual(document.text as String, "ABCsdD")
+        XCTAssertEqual(surface.handleCursorSwipe(dx: SwipeGestureMetrics.cursorPointsPerCharacter * -2, dy: 0, startKey: d), .active)
+        XCTAssertEqual(document.text as String, "ABCsD")
+        XCTAssertEqual(document.cursor, 2)
+    }
     /// 削除キーの長押し連続削除は廃止 (左スワイプの削除スクラブが置き換える)。
     @MainActor
     func testDeleteKeyHasNoLongPressRepeat() throws {
