@@ -146,3 +146,56 @@ struct KeyboardSettings {
     }
     func apply(_ value: LayoutSettings) { snapshot = value; japanese = value.japanese }
 }
+
+/// 学習リセット要求の世代管理 (バッチK3)。
+/// アプリ本体はキーボード拡張の Application Support (NumberKey/KeyboardMemory) を
+/// 直接削除できないため、共有 App Group UserDefaults の要求世代を +1 するだけにする。
+/// キーボード拡張は起動・再表示時 (組成が空のとき) に未適用世代を検知して 1 回だけ
+/// 学習ディレクトリ削除・変換器再生成・選択履歴消去を実行し、適用済み世代を記録する。
+struct LearningResetStore {
+    static let appGroupID = "group.jp.onejpkey.NumberKey"
+    static let requestedGenerationKey = "learningReset.requestedGeneration.v1"
+    static let appliedGenerationKey = "learningReset.appliedGeneration.v1"
+
+    private let defaults: UserDefaults
+
+    init(defaults: UserDefaults? = nil) {
+        self.defaults = defaults ?? UserDefaults(suiteName: Self.appGroupID) ?? .standard
+    }
+
+    var requestedGeneration: Int {
+        defaults.integer(forKey: Self.requestedGenerationKey)
+    }
+
+    var appliedGeneration: Int {
+        defaults.integer(forKey: Self.appliedGenerationKey)
+    }
+
+    /// アプリ側: 要求世代を +1 するのみ (ファイル削除は行わない)。
+    @discardableResult
+    func requestReset() -> Int {
+        let next = requestedGeneration + 1
+        defaults.set(next, forKey: Self.requestedGenerationKey)
+        return next
+    }
+
+    /// 未適用のリセット要求世代があれば返す (適用済みまたは未要求なら nil)。
+    func pendingGeneration() -> Int? {
+        let req = requestedGeneration
+        return (req > 0 && req != appliedGeneration) ? req : nil
+    }
+
+    /// キーボード側: 指定世代のリセット完了を記録する。
+    func markApplied(_ generation: Int) {
+        defaults.set(generation, forKey: Self.appliedGenerationKey)
+    }
+
+    /// 未適用世代があれば performReset を 1 回だけ実行し、適用済み世代を記録する。
+    @discardableResult
+    func applyPendingIfNeeded(_ performReset: () -> Void) -> Bool {
+        guard let generation = pendingGeneration() else { return false }
+        performReset()
+        markApplied(generation)
+        return true
+    }
+}

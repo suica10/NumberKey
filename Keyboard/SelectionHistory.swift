@@ -100,6 +100,19 @@ final class SelectionHistoryStore: @unchecked Sendable {
         saveQueue.sync {}
     }
 
+    /// 選択履歴をすべて消去する (バッチK3: 学習リセット)。
+    /// 先行する非同期保存を書き切った上で共有 UserDefaults とキャッシュを空にし、トークンを更新する。
+    func clear() {
+        flush()
+        let token = UUID().uuidString
+        lock.lock()
+        cache = []
+        cachedToken = token
+        lock.unlock()
+        defaults.removeObject(forKey: Self.storageKey)
+        defaults.set(token, forKey: Self.tokenKey)
+    }
+
     /// 確定を記録する。同じ読み・同じ候補の再記録は順位の更新だけになる。
     func record(reading: String, choice: String) {
         guard !reading.isEmpty, !choice.isEmpty else { return }
@@ -133,10 +146,26 @@ final class SelectionHistoryStore: @unchecked Sendable {
     /// 候補列に実在する候補だけを動かし、履歴にあっても変換器が今回
     /// 出していない候補は注入しない。履歴が無い・該当が無ければ
     /// 入力の順序をそのまま返す。
-    static func applyingHistory(_ choices: [String], to candidates: [String]) -> [String] {
+    /// バッチK3: 読みの非 ASCII 文字数が 8 以上かつ変換済み候補が存在するとき、
+    /// 無変換候補 (読みそのまま / 全カタカナ変換) は先頭昇格の対象外にする。
+    static func applyingHistory(_ choices: [String], to candidates: [String], reading: String = "") -> [String] {
         guard !choices.isEmpty, !candidates.isEmpty else { return candidates }
+        let nonASCIICount = reading.reduce(0) { $0 + ($1.isASCII ? 0 : 1) }
+        let katakanaReading: String
+        let blockNoConversion: Bool
+        if nonASCIICount >= 8 {
+            katakanaReading = reading.applyingTransform(.hiraganaToKatakana, reverse: false) ?? reading
+            blockNoConversion = candidates.contains { $0 != reading && $0 != katakanaReading }
+        } else {
+            katakanaReading = reading
+            blockNoConversion = false
+        }
+
         var head: [String] = []
         for choice in choices where candidates.contains(choice) && !head.contains(choice) {
+            if blockNoConversion && (choice == reading || choice == katakanaReading) {
+                continue
+            }
             head.append(choice)
         }
         guard !head.isEmpty else { return candidates }

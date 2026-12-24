@@ -24,6 +24,8 @@ struct SettingsView: View {
     @State private var gateState: PurchaseState = PurchaseGate.evaluateForDisplay()
     @AppStorage("setupGuide.seen.v1") private var setupGuideSeen = false
     @State private var showSetupGuide = false
+    @State private var showLearningResetConfirm = false
+    @State private var learningResetRequested = false
     @State private var keyboardActivated = KeyboardSettings.lastActivatedAt != nil
     /// 購入状態の表示は StoreKit の確認結果を優先し、未確認の間は共有フラグ側の判定を使う。
     private var displayState: PurchaseState { store.isPurchased ? .unlocked : gateState }
@@ -207,6 +209,15 @@ struct SettingsView: View {
                     Text("設定は自動保存されます。キーボードを次に開いたときに反映されます。")
                     Text("入力内容は送信せず、選んだ変換候補を端末内に学習します。")
                         .font(.footnote).foregroundStyle(.secondary)
+                    Button("学習をリセット", role: .destructive) {
+                        showLearningResetConfirm = true
+                    }
+                    if learningResetRequested {
+                        Text("リセットを受け付けました。次にキーボードを開いたときに反映されます。")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                    Text("変換の学習と選択履歴をリセットします。ユーザー辞書・定型文・クリップボード履歴は削除されません。次にキーボードを開いたときに反映されます。")
+                        .font(.footnote).foregroundStyle(.secondary)
                 }
                 Section("入力を試す") {
                     TextEditor(text: $sample)
@@ -232,6 +243,19 @@ struct SettingsView: View {
                 }
             }
             .navigationTitle("One Keyboard")
+            .confirmationDialog(
+                "学習をリセットしますか？",
+                isPresented: $showLearningResetConfirm,
+                titleVisibility: .visible
+            ) {
+                Button("リセットする", role: .destructive) {
+                    LearningResetStore().requestReset()
+                    learningResetRequested = true
+                }
+                Button("キャンセル", role: .cancel) {}
+            } message: {
+                Text("変換の学習と選択履歴を消去します。ユーザー辞書・定型文・クリップボード履歴は削除されません。次にキーボードを開いたときに反映されます。")
+            }
             .onChange(of: layout) { _, value in KeyboardSettings().apply(value) }
             .task {
                 userDictCount = UserDictionaryStore().entries.count

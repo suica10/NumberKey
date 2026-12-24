@@ -491,4 +491,210 @@ final class LiveConversionTests: XCTestCase {
         let v2Result = await service.candidates(for: comp, generation: ConversionGeneration.shared.next()) ?? []
         XCTAssertEqual(v2Result.first, "コーヒー", "v2: rank-0 katakana word こーひー -> コーヒー must stay first")
     }
+
+    // MARK: 10. Batch K3 long-reading cap, boundary, history guard, and learning reset
+
+    func testLongReadingCapEvenAtRank0AndNoConvertedFallback() {
+        // 1. Reading length >= 8 with katakana at converter rank 0 -> converted candidate first
+        let longReading = "あしたはあすのかぜ" // 9 non-ASCII chars
+        let candsKata0 = ["アシタハアスノカゼ", "明日は明日の風", "あしたはあすのかぜ", "明日は明日の風邪"]
+        let scoresKata0: [Float] = [-4.0, -6.0, -4.5, -6.5]
+        let orderKata0 = ConversionService.cappedOrder(
+            candidates: candsKata0,
+            adjustedScores: scoresKata0,
+            reading: longReading
+        )
+        let resKata0 = orderKata0.map { candsKata0[$0] }
+        XCTAssertEqual(resKata0.first, "明日は明日の風", "Converted candidate must beat rank-0 katakana for length >= 8")
+        // Capped no-conversion candidates keep relative order below best converted candidate
+        XCTAssertEqual(resKata0, ["明日は明日の風", "アシタハアスノカゼ", "あしたはあすのかぜ", "明日は明日の風邪"])
+
+        // Same for hiragana reading at converter rank 0
+        let candsHira0 = ["あしたはあすのかぜ", "明日は明日の風", "アシタハアスノカゼ"]
+        let scoresHira0: [Float] = [-3.0, -6.0, -4.0]
+        let resHira0 = ConversionService.cappedOrder(
+            candidates: candsHira0,
+            adjustedScores: scoresHira0,
+            reading: longReading
+        ).map { candsHira0[$0] }
+        XCTAssertEqual(resHira0.first, "明日は明日の風", "Converted candidate must beat rank-0 hiragana for length >= 8")
+
+        // 3. No converted candidate exists at length >= 8 -> order unchanged
+        let onlyNoConv = ["アシタハアスノカゼ", "あしたはあすのかぜ"]
+        let onlyScores: [Float] = [-4.0, -5.0]
+        let resOnly = ConversionService.cappedOrder(
+            candidates: onlyNoConv,
+            adjustedScores: onlyScores,
+            reading: longReading
+        ).map { onlyNoConv[$0] }
+        XCTAssertEqual(resOnly, ["アシタハアスノカゼ", "あしたはあすのかぜ"], "Order must be unchanged when no converted candidate exists")
+    }
+
+    func testLongReadingCapBoundary7Vs8AndASCIITailExcluded() {
+        // Exactly 7 non-ASCII chars (インターネット): rank-0 katakana preserved
+        let reading7 = "いんたーねっと"
+        XCTAssertEqual(ConversionService.readingKanaLength(reading7), 7)
+        let cands7 = ["インターネット", "印ターネット", "いんたーねっと"]
+        let scores7: [Float] = [-4.0, -6.0, -3.0]
+        let res7 = ConversionService.cappedOrder(
+            candidates: cands7,
+            adjustedScores: scores7,
+            reading: reading7
+        ).map { cands7[$0] }
+        XCTAssertEqual(res7.first, "インターネット", "7-kana rank-0 katakana must stay first")
+
+        // 7 non-ASCII + ASCII romaji tail ("いんたーねっとk") -> length is still 7 (< 8)
+        let reading7Tail = "いんたーねっとk"
+        XCTAssertEqual(ConversionService.readingKanaLength(reading7Tail), 7)
+        let cands7Tail = ["インターネットk", "印ターネットk"]
+        let scores7Tail: [Float] = [-4.0, -6.0]
+        let res7Tail = ConversionService.cappedOrder(
+            candidates: cands7Tail,
+            adjustedScores: scores7Tail,
+            reading: reading7Tail
+        ).map { cands7Tail[$0] }
+        XCTAssertEqual(res7Tail.first, "インターネットk", "ASCII tail must not count toward length 8 threshold")
+
+        // Exactly 8 non-ASCII chars -> rank-0 katakana IS capped below converted candidate
+        let reading8 = "あいうえおかきく"
+        XCTAssertEqual(ConversionService.readingKanaLength(reading8), 8)
+        let cands8 = ["アイウエオカキク", "愛上岡菊"]
+        let scores8: [Float] = [-3.0, -6.0]
+        let res8 = ConversionService.cappedOrder(
+            candidates: cands8,
+            adjustedScores: scores8,
+            reading: reading8
+        ).map { cands8[$0] }
+        XCTAssertEqual(res8.first, "愛上岡菊", "8-kana rank-0 katakana must be capped below converted candidate")
+    }
+
+    func testLongReadingCapOnV3V2AndPrefixConversionPaths() async {
+        let service = ConversionService()
+        let reading = "あしたはあすのかぜ"
+        let katakana = "アシタハアスノカゼ"
+        var comp = ComposingText()
+        comp.insertAtCursorPosition(reading, inputStyle: .direct)
+
+        defer {
+            ConversionService.v3ScoreFunctionOverride = nil
+            ConversionService.v2ScoreFunctionOverride = nil
+        }
+
+        // v3 path: katakana & hiragana scored +100
+        ConversionService.v3ScoreFunctionOverride = { candidates, _ in
+            candidates.map { ($0 == katakana || $0 == reading) ? 100.0 : -6.0 }
+        }
+        let v3 = await service.candidates(for: comp, generation: ConversionGeneration.shared.next()) ?? []
+        XCTAssertFalse(v3.isEmpty)
+        XCTAssertNotEqual(v3.first, katakana, "v3: long reading must not put katakana first")
+        XCTAssertNotEqual(v3.first, reading, "v3: long reading must not put hiragana first")
+
+        // Prefix conversion (v3)
+        let pV3 = await service.prefixTopCandidate(for: reading, generation: ConversionGeneration.shared.next())
+        XCTAssertNotNil(pV3)
+        XCTAssertNotEqual(pV3, katakana, "prefix v3: long reading must not put katakana first")
+        XCTAssertNotEqual(pV3, reading, "prefix v3: long reading must not put hiragana first")
+
+        // v2 path: katakana & hiragana scored +100
+        ConversionService.v3ScoreFunctionOverride = nil
+        ConversionService.v2ScoreFunctionOverride = { candidates in
+            candidates.map { ($0 == katakana || $0 == reading) ? 100.0 : -6.0 }
+        }
+        let v2 = await service.candidates(for: comp, generation: ConversionGeneration.shared.next()) ?? []
+        XCTAssertFalse(v2.isEmpty)
+        XCTAssertNotEqual(v2.first, katakana, "v2: long reading must not put katakana first")
+        XCTAssertNotEqual(v2.first, reading, "v2: long reading must not put hiragana first")
+
+        // Prefix conversion (v2)
+        let pV2 = await service.prefixTopCandidate(for: reading, generation: ConversionGeneration.shared.next())
+        XCTAssertNotNil(pV2)
+        XCTAssertNotEqual(pV2, katakana, "prefix v2: long reading must not put katakana first")
+        XCTAssertNotEqual(pV2, reading, "prefix v2: long reading must not put hiragana first")
+    }
+
+    func testSelectionHistoryPromotionGuard() {
+        // Length >= 8: recorded katakana / hiragana choice is NOT promoted above converted candidates
+        let longReading = "あしたはあすのかぜ"
+        let candidates = ["明日は明日の風", "明日は明日の風邪", "アシタハアスノカゼ", "あしたはあすのかぜ"]
+        let blocked = SelectionHistoryStore.applyingHistory(
+            ["アシタハアスノカゼ", "あしたはあすのかぜ"],
+            to: candidates,
+            reading: longReading
+        )
+        XCTAssertEqual(blocked.first, "明日は明日の風", "History must not promote katakana/hiragana for length >= 8")
+        XCTAssertTrue(blocked.contains("アシタハアスノカゼ"), "Demoted katakana remains in candidate list")
+
+        // Length >= 8: converted candidate choice IS still promoted
+        let promotedConverted = SelectionHistoryStore.applyingHistory(
+            ["アシタハアスノカゼ", "明日は明日の風邪"],
+            to: candidates,
+            reading: longReading
+        )
+        XCTAssertEqual(promotedConverted.first, "明日は明日の風邪", "Converted candidate history promotion still works at length >= 8")
+
+        // Length < 8: katakana promotion unchanged
+        let shortReading = "らいぶ"
+        let shortCands = ["来部", "ライブ", "らいぶ"]
+        let shortPromoted = SelectionHistoryStore.applyingHistory(
+            ["ライブ"],
+            to: shortCands,
+            reading: shortReading
+        )
+        XCTAssertEqual(shortPromoted.first, "ライブ", "Length < 8 katakana promotion remains allowed")
+    }
+
+    func testLearningResetGenerationAndExecutionOnce() async throws {
+        let suiteName = "jp.onejpkey.NumberKey.test.reset.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nk-reset-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        // Seed a fake learning file inside KeyboardMemory and a selection history entry
+        let sentinelFile = tempDir.appendingPathComponent("learning.dat")
+        try Data("polluted".utf8).write(to: sentinelFile)
+        let history = SelectionHistoryStore(defaults: defaults, asynchronousSave: false)
+        history.record(reading: "あしたはあすのかぜ", choice: "アシタハアスノカゼ")
+        XCTAssertEqual(history.choices(for: "あしたはあすのかぜ"), ["アシタハアスノカゼ"])
+
+        // App-side request only increments generation (does NOT delete files or clear history directly)
+        let resetStore = LearningResetStore(defaults: defaults)
+        XCTAssertNil(resetStore.pendingGeneration())
+        let gen1 = resetStore.requestReset()
+        XCTAssertEqual(gen1, 1)
+        XCTAssertEqual(resetStore.pendingGeneration(), 1)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: sentinelFile.path), "App request must not delete files directly")
+        XCTAssertEqual(history.choices(for: "あしたはあすのかぜ"), ["アシタハアスノカゼ"], "App request must not clear history directly")
+
+        // Keyboard-side load detects generation 1 once, clears history & learning directory
+        let service = ConversionService(memoryDirectoryURL: tempDir)
+        var resetExecutions = 0
+        if let pending = resetStore.pendingGeneration() {
+            resetExecutions += 1
+            history.clear()
+            await service.resetLearningData()
+            resetStore.markApplied(pending)
+        }
+        XCTAssertEqual(resetExecutions, 1)
+        XCTAssertNil(resetStore.pendingGeneration(), "Same generation must not remain pending")
+        XCTAssertTrue(history.choices(for: "あしたはあすのかぜ").isEmpty, "History must be cleared")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: sentinelFile.path), "KeyboardMemory contents must be deleted")
+
+        // Second load with same generation does NOT re-run reset
+        let ranAgain = resetStore.applyPendingIfNeeded {
+            resetExecutions += 1
+        }
+        XCTAssertFalse(ranAgain)
+        XCTAssertEqual(resetExecutions, 1, "Reset must run exactly once per generation")
+
+        // Converter remains functional after reset
+        var comp = ComposingText()
+        comp.insertAtCursorPosition("きょう", inputStyle: .direct)
+        let postReset = await service.candidates(for: comp, generation: ConversionGeneration.shared.next())
+        XCTAssertNotNil(postReset)
+        XCTAssertFalse(postReset!.isEmpty, "Converter must work normally after resetLearningData")
+    }
 }

@@ -59,17 +59,41 @@ actor ConversionService {
     /// フルに計算してから捨てる「先行車両の渋滞」が起きる。実行開始時点で
     /// 自分より新しい世代が既に届いていたら、変換自体を丸ごと省く。
     private var newestGeneration = 0
+    private let customMemoryDirectoryURL: URL?
     private lazy var memoryDirectoryURL: URL = {
-        let supportDirectory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        let directory = supportDirectory
-            .appendingPathComponent("NumberKey", isDirectory: true)
-            .appendingPathComponent("KeyboardMemory", isDirectory: true)
+        let directory: URL
+        if let customMemoryDirectoryURL {
+            directory = customMemoryDirectoryURL
+        } else {
+            let supportDirectory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            directory = supportDirectory
+                .appendingPathComponent("NumberKey", isDirectory: true)
+                .appendingPathComponent("KeyboardMemory", isDirectory: true)
+        }
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         return directory
     }()
 
+    init(memoryDirectoryURL: URL? = nil) {
+        self.customMemoryDirectoryURL = memoryDirectoryURL
+    }
+
     func warmUp() {
         if converter == nil { converter = .withDefaultDictionary() }
+    }
+
+    /// 学習データディレクトリ (NumberKey/KeyboardMemory) の中身を削除し、
+    /// 変換器インスタンスを破棄して再生成する (バッチK3: 学習リセット)。
+    func resetLearningData() {
+        learningCandidates.removeAll()
+        converter = nil
+        let fm = FileManager.default
+        if let items = try? fm.contentsOfDirectory(at: memoryDirectoryURL, includingPropertiesForKeys: nil) {
+            for item in items {
+                try? fm.removeItem(at: item)
+            }
+        }
+        warmUp()
     }
 
     /// 世代遅れでスキップした場合は nil を返す（本当に候補が無い場合の [] と区別する）。
@@ -115,31 +139,61 @@ actor ConversionService {
         return ranked.first
     }
 
+    /// 長い読みでランク 0 の無変換候補も含めてキャップする非 ASCII 文字数の閾値 (バッチK3)。
+    static let longReadingCapThreshold = 8
+
+    /// 読みの非 ASCII 文字数 (末尾ローマ字等の ASCII は数えない, バッチK3)。
+    static func readingKanaLength(_ reading: String) -> Int {
+        reading.reduce(0) { $0 + ($1.isASCII ? 0 : 1) }
+    }
+
     /// 読みそのまま、または読み全体のカタカナ変換 (末尾の ASCII 英字はそのまま) か。
     static func isNoConversionCandidate(_ candidate: String, reading: String, katakanaReading: String) -> Bool {
         candidate == reading || candidate == katakanaReading
     }
 
-    /// 変換器ランク > 0 の無変換候補 (読みそのまま / 全カタカナ変換) が
-    /// リランクでランク 0 候補を上回らないよう、調整後スコアをランク 0 未満へ
-    /// キャップした最終順位を返す (バッチK2)。
-    /// ランク 0 が無変換候補自身 (例: こーひー→コーヒー) の場合はキャップしない。
+    /// 無変換候補 (読みそのまま / 全カタカナ変換) のリランク順位キャップ (バッチK2 / K3)。
+    /// - 読みの非 ASCII 文字数 >= 8 かつ変換済み候補が 1 件以上ある場合:
+    ///   変換器ランク 0 を含む全ての無変換候補を、最良の変換済み候補の調整後スコア未満へキャップする。
+    ///   変換済み候補が 1 件も無ければ順序を変えない。
+    /// - 読みの非 ASCII 文字数 < 8 (バッチK2):
+    ///   変換器ランク > 0 の無変換候補のみをランク 0 の調整後スコア未満へキャップし、
+    ///   ランク 0 のカタカナ語 (例: こーひー→コーヒー、いんたーねっと→インターネット) はそのまま残す。
     static func cappedOrder(candidates: [String], adjustedScores: [Float], reading: String) -> [Int] {
         guard candidates.count > 1, !reading.isEmpty else {
             return Array(candidates.indices)
         }
         let katakanaReading = reading.applyingTransform(.hiraganaToKatakana, reverse: false) ?? reading
-        let rank0Score = adjustedScores[0]
+        let isNoConv = candidates.map {
+            isNoConversionCandidate($0, reading: reading, katakanaReading: katakanaReading)
+        }
         var capped = adjustedScores
-        if rank0Score.isFinite {
-            let capLimit = rank0Score.nextDown
-            for i in 1..<candidates.count {
-                if isNoConversionCandidate(candidates[i], reading: reading, katakanaReading: katakanaReading),
-                   capped[i] >= rank0Score {
+
+        if readingKanaLength(reading) >= longReadingCapThreshold {
+            var bestConvertedScore: Float?
+            for i in candidates.indices where !isNoConv[i] && adjustedScores[i].isFinite {
+                if let current = bestConvertedScore {
+                    if adjustedScores[i] > current { bestConvertedScore = adjustedScores[i] }
+                } else {
+                    bestConvertedScore = adjustedScores[i]
+                }
+            }
+            if let ceiling = bestConvertedScore {
+                let capLimit = ceiling.nextDown
+                for i in candidates.indices where isNoConv[i] && capped[i] >= ceiling {
+                    capped[i] = capLimit
+                }
+            }
+        } else {
+            let rank0Score = adjustedScores[0]
+            if rank0Score.isFinite {
+                let capLimit = rank0Score.nextDown
+                for i in 1..<candidates.count where isNoConv[i] && capped[i] >= rank0Score {
                     capped[i] = capLimit
                 }
             }
         }
+
         return candidates.indices.sorted { a, b in
             if capped[a] != capped[b] { return capped[a] > capped[b] }
             if adjustedScores[a] != adjustedScores[b] { return adjustedScores[a] > adjustedScores[b] }

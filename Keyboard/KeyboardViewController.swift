@@ -659,11 +659,35 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     private var lastAppearanceSnapshot: LayoutSettings?
     private var lastAppearanceJapanese: Bool?
     private var lastAppearanceStyle: UIUserInterfaceStyle = .unspecified
+    private var applyingResetGeneration: Int?
+
+    /// アプリ側からの学習リセット要求を、組成が空のタイミング (起動・再表示時) に
+    /// 世代ごとに 1 回だけ実行する (バッチK3)。
+    private func applyPendingLearningResetIfNeeded() {
+        guard composition.isEmpty else { return }
+        let resetStore = LearningResetStore()
+        guard let generation = resetStore.pendingGeneration(),
+              applyingResetGeneration != generation else { return }
+        applyingResetGeneration = generation
+        selectionHistory.clear()
+        learningTargets = .empty
+        let service = self.service
+        Task {
+            await service.resetLearningData()
+            await MainActor.run {
+                resetStore.markApplied(generation)
+                if self.applyingResetGeneration == generation {
+                    self.applyingResetGeneration = nil
+                }
+            }
+        }
+    }
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
         // キーボードを開くたびに判定し直す（アプリ側で購入された場合に追随する）。
         refreshPurchaseState()
+        applyPendingLearningResetIfNeeded()
         if PerfProbe.enabled { PerfProbe.shared.reset(); perfLabel.text = nil }
         settings = KeyboardSettings()
         // 設定が変わったときだけキャンバスを組み直す。毎回組み直すと、キーボードを
@@ -2000,7 +2024,9 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
             // 先頭固定よりも前に来る (優先順位: 履歴 > ユーザー辞書 >
             // SNS > その他)。
             let withHistory = SelectionHistoryStore.applyingHistory(
-                self.selectionHistory.choices(for: snapshot.convertTarget), to: withUserDict)
+                self.selectionHistory.choices(for: snapshot.convertTarget),
+                to: withUserDict,
+                reading: snapshot.convertTarget)
             let newCandidates = Array(withHistory.prefix(30))
             let candidatesChanged = newCandidates != self.candidates
             if candidatesChanged { self.candidates = newCandidates }
