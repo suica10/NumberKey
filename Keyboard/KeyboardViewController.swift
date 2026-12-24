@@ -276,12 +276,28 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     private let recentEmojiStore = RecentEmojiStore()
     private var emojiPanelOpenedAt: Date?
     private var lastStripValues: [String] = []
-    // 販売ビルド: 有料機能（定型文・クリップボード履歴・辞書パック）が
+    // 販売ビルド: 有料機能（定型文・クリップボード履歴・辞書パック・ライブ変換）が
     // 使えるか。体験期間終了後は false になり、各機能の入口でのみ案内を
     // 出す（2026-11-26 仕様変更: 全面ロックアウト廃止）。基本入力はこの
     // フラグに一切影響されない。既定は true（判定前・判定失敗時は
     // PurchaseGate のフェイルオープンと合わせて機能を止めない）。
     private var premiumFeaturesEnabled = true
+    /// ライブ変換の現在設定値 (rebuildCanvas で settings.snapshot から同期し、打鍵ごとの UserDefaults 読みを避ける)。
+    private var liveConversionEnabled = false
+    /// ライブ表示のちらつき防止状態 (1 組成の寿命で保持、resetComposition で初期化)。
+    private var liveDisplayState = LiveDisplayState()
+    private var isLiveDisplayActive: Bool {
+        LiveConversion.isActive(
+            settingEnabled: liveConversionEnabled,
+            premiumEnabled: premiumFeaturesEnabled,
+            isJapanese: isJapanese,
+            compositionEmpty: composition.isEmpty,
+            hasSelection: selected != nil,
+            cursorAtEnd: composition.convertTargetCursorPosition == composition.convertTarget.count,
+            isCapturing: isCapturing,
+            englishWordMode: englishWordMode
+        )
+    }
     private let clipboardStack = UIStackView()
     private let clipboardClearButton = UIButton(type: .system)
     private var isClipboardPicking = false
@@ -972,6 +988,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     }
     private func rebuildCanvas() {
         let snapshot = settings.snapshot
+        liveConversionEnabled = snapshot.liveConversion
         overrideUserInterfaceStyle = snapshot.theme == 1 ? .light : snapshot.theme == 2 ? .dark : .unspecified
         refreshAppearance()
         canvas.isHidden = flickActive
@@ -1793,9 +1810,14 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
                 showEnglishWordCandidates()
             } else {
                 let inputText = isRomanInput ? text.lowercased() : japaneseFullWidth(text)
-                composition.insertAtCursorPosition(inputText, inputStyle: isRomanInput ? .roman2kana : .direct)
-                selected = nil
-                scheduleConversion()
+                if !isRomanInput && LiveConversion.shouldAutoCommitPunctuation(inputText, liveActive: isLiveDisplayActive) {
+                    commitCurrent()
+                    hostInsert(inputText)
+                } else {
+                    composition.insertAtCursorPosition(inputText, inputStyle: isRomanInput ? .roman2kana : .direct)
+                    selected = nil
+                    scheduleConversion()
+                }
             }
         } else {
             commitCurrent()
@@ -1864,6 +1886,11 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         bracketCandidates = []
         guard isJapanese else { insert(text); return }
         if composition.isEmpty && (text == "、" || text == "。") { insert(text); return }
+        if !composition.isEmpty && LiveConversion.shouldAutoCommitPunctuation(text, liveActive: isLiveDisplayActive) {
+            commitCurrent()
+            hostInsert(text)
+            return
+        }
         if composition.input.count >= 96 { commitRaw() }
         composition.insertAtCursorPosition(text, inputStyle: .direct)
         selected = nil
@@ -1922,7 +1949,12 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         // 空のときの「基本候補で先埋め」もしない: 単語の打ち始めに [かな, カナ]
         // が一瞬出てから本候補に総入れ替えされる二度表示が、ちらつきの主因。
         // 変換は約5msで返るので、先埋めなしでも空白は知覚できない。
-        if snapshot.isEmpty { candidates = []; englishExtraValues = []; packExtraValues = []; userDictExtraValues = []; predictedCandidates = [] }
+        if snapshot.isEmpty {
+            candidates = []; englishExtraValues = []; packExtraValues = []; userDictExtraValues = []; predictedCandidates = []
+            liveDisplayState.reset()
+        } else if isLiveDisplayActive {
+            liveDisplayState.onCompositionChanged(convertTarget: snapshot.convertTarget)
+        }
         conversionTask?.cancel()
         renderState()
         PerfProbe.shared.record("input", since: inputStamp)
@@ -1976,11 +2008,37 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
             self.learningTargets = learning
             self.conversionReady = true
             self.endConversionWait()
+            // ライブ変換 (バッチK): tail が空なら通常パイプラインの先頭候補を
+            // 即座にライブ表示へ反映し、候補帯と1段階で差し替える。
+            // tail 非空＋prefix 非空の場合は候補帯を先に更新し (遅延・並べ替え無し)、
+            // 同一タスク・同一世代でプレフィックス変換を発行する。
+            let split = LiveConversion.splitTail(snapshot.convertTarget)
+            let liveActiveNow = self.isLiveDisplayActive
+            let needsPrefixConversion = liveActiveNow && !split.tail.isEmpty && !split.prefix.isEmpty
+            if liveActiveNow && !needsPrefixConversion {
+                self.liveDisplayState.onConversionResult(
+                    convertTarget: snapshot.convertTarget,
+                    pipelineTop: newCandidates.first,
+                    prefixTop: nil
+                )
+            }
             // 待ち中のスペース・Enter・積んだ打鍵をこの結果に適用する (バッチA §17)。
             // 候補が前回と同一なら候補欄の再描画は省くが、有効/無効の見た目
             // だけは必ず戻す (バッチA §14)。
-            self.applyPendingInput(candidatesChanged: candidatesChanged)
+            self.applyPendingInput(candidatesChanged: candidatesChanged, forceRenderMarked: liveActiveNow && !needsPrefixConversion)
             self.updatePerfOverlay()
+
+            if needsPrefixConversion {
+                guard !Task.isCancelled, self.revision == requestRevision, self.isLiveDisplayActive else { return }
+                let prefixTop = await service.prefixTopCandidate(for: split.prefix, generation: generation, context: contextSnapshot)
+                guard !Task.isCancelled, self.revision == requestRevision, self.isLiveDisplayActive else { return }
+                self.liveDisplayState.onConversionResult(
+                    convertTarget: snapshot.convertTarget,
+                    pipelineTop: newCandidates.first,
+                    prefixTop: prefixTop
+                )
+                self.renderState()
+            }
         }
     }
     // MARK: 変換待ち中の入力と候補帯の見た目 (バッチA §14 / §17)
@@ -2029,7 +2087,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
 
     /// 変換結果が届いた (または英単語モードで候補が決まった) ときに、待ち中の
     /// スペース・Enter・積んだ打鍵を適用する。
-    private func applyPendingInput(candidatesChanged: Bool) {
+    private func applyPendingInput(candidatesChanged: Bool, forceRenderMarked: Bool = false) {
         let (resolution, replay) = pendingInput.resolve(candidateCount: candidates.count)
         selected = resolution.selected
         if resolution.commit {
@@ -2038,7 +2096,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
             } else {
                 commitRaw(trailingLiteralSpaces: resolution.literalSpaces)
             }
-        } else if candidatesChanged || resolution.selected != nil {
+        } else if candidatesChanged || resolution.selected != nil || forceRenderMarked {
             renderState()
         }
         applyCandidateAvailability()
@@ -2195,9 +2253,15 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     private func renderState(updateMarked: Bool = true) {
         if !isJapanese { refreshEnglishSuggestions() }
         if updateMarked {
-            let display = selected.flatMap { candidates.indices.contains($0) ? candidates[$0] : nil } ?? composition.convertTarget
-            let caret = selected == nil ? String(display.prefix(composition.convertTargetCursorPosition)).utf16.count : display.utf16.count
-            PerfProbe.shared.measure("show") { editor.show(display, caret: caret) }
+            if isLiveDisplayActive {
+                let display = liveDisplayState.currentDisplay ?? composition.convertTarget
+                let caret = display.utf16.count
+                PerfProbe.shared.measure("show") { editor.show(display, caret: caret) }
+            } else {
+                let display = selected.flatMap { candidates.indices.contains($0) ? candidates[$0] : nil } ?? composition.convertTarget
+                let caret = selected == nil ? String(display.prefix(composition.convertTargetCursorPosition)).utf16.count : display.utf16.count
+                PerfProbe.shared.measure("show") { editor.show(display, caret: caret) }
+            }
         }
         activeSurface.setComposing(!composition.isEmpty)
         // 候補バーは常時表示 (高さ固定) のため、候補の有無で帯の
@@ -2739,8 +2803,22 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     }
     private func commitCurrent() {
         guard !composition.isEmpty else { return }
-        if let selected, candidates.indices.contains(selected) { commit(candidates[selected], learn: shouldLearn(candidates[selected])) }
-        else { commitRaw() }
+        if let selected, candidates.indices.contains(selected) {
+            commit(candidates[selected], learn: shouldLearn(candidates[selected]))
+        } else if isLiveDisplayActive {
+            let (queuedSpaces, replay) = pendingInput.flushAsLiteral()
+            let resolution = LiveConversion.resolveCommit(
+                convertTarget: composition.convertTarget,
+                conversionReady: conversionReady,
+                pipelineTop: candidates.first,
+                liveState: liveDisplayState
+            )
+            commit(resolution.text, learn: resolution.learnEligible && shouldLearn(resolution.text))
+            if queuedSpaces > 0 { hostInsert(String(repeating: " ", count: queuedSpaces)) }
+            replay.forEach { $0() }
+        } else {
+            commitRaw()
+        }
     }
     /// 組成をかなのまま確定する。変換待ち中に溜まったスペースがあれば
     /// (結果を使わずに確定する = 安全弁)、確定の後ろに半角スペースとして
@@ -2788,6 +2866,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         englishWordMode = false
         predictedCandidates = []
         composition = ComposingText(); candidates = []; selected = nil
+        liveDisplayState.reset()
         learningTargets = .empty
         // 組成が破棄・確定される場面。キューの中身は呼び出し側 (commitRaw /
         // applyPendingInput / syncHostChange) が先に取り出して処理済み。

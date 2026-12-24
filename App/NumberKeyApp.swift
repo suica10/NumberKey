@@ -38,12 +38,12 @@ struct SettingsView: View {
                             .font(.footnote).foregroundStyle(.secondary)
                     case .trial(let daysLeft):
                         Text("体験中（残り\(daysLeft)日）")
-                        Text("体験期間は1週間です。終了後は定型文・クリップボード履歴・辞書パックが使えなくなります（入力そのものはそのまま使えます）。購入すると、全機能を引き続き使えます。")
+                        Text("体験期間は1週間です。終了後は定型文・クリップボード履歴・辞書パック・ライブ変換が使えなくなります（入力そのものはそのまま使えます）。購入すると、全機能を引き続き使えます。")
                             .font(.footnote).foregroundStyle(.secondary)
                         purchaseButtons
                     case .expired:
                         Text("体験期間が終了しました")
-                        Text("入力そのものはそのまま使えます。購入すると、定型文・クリップボード履歴・辞書パックも使えるようになります。")
+                        Text("入力そのものはそのまま使えます。購入すると、定型文・クリップボード履歴・辞書パック・ライブ変換も使えるようになります。")
                             .font(.footnote).foregroundStyle(.secondary)
                         purchaseButtons
                     }
@@ -64,6 +64,12 @@ struct SettingsView: View {
                     }
                     if layout.flickMode {
                         Toggle("フリックのガイド文字", isOn: $layout.flickGuideLetters)
+                    }
+                    Toggle("ライブ変換", isOn: $layout.liveConversion)
+                        .disabled(displayState == .expired)
+                    if displayState == .expired {
+                        Text("ライブ変換はフルアンロック機能です。")
+                            .font(.footnote).foregroundStyle(.secondary)
                     }
                     Picker("配色", selection: $layout.theme) {
                         Text("自動").tag(0); Text("ライト").tag(1); Text("ダーク").tag(2)

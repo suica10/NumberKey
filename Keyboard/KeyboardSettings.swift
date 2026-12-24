@@ -44,6 +44,8 @@ struct LayoutSettings: Codable, Equatable {
     /// 着せ替えの内容 (要素ごとの個別色＋背景画像まわり)。customizationEnabled
     /// が ON のときだけ効く。定義は KeyboardAppearance.swift。
     var customAppearance = CustomAppearance()
+    /// ライブ変換 (バッチK)。デフォルト OFF。期限切れ時は強制 OFF。
+    var liveConversion = false
     // 定型文はこの共有設定には含めない。キーボード拡張自身の PhraseStore が持ち、
     // App Group の署名状態に左右されないようにするため（旧データの phrases キーは
     // デコード時に無視される。移行は PhraseStore の legacyPhrases が担う）。
@@ -51,7 +53,7 @@ struct LayoutSettings: Codable, Equatable {
     static let defaults = LayoutSettings()
     static let prefix = "NUMBERKEY_LAYOUT_V1:"
 
-    private enum CodingKeys: String, CodingKey { case version, keyHeight, theme, japanese, flickMode, flickGuideLetters, customizationEnabled, customAppearance }
+    private enum CodingKeys: String, CodingKey { case version, keyHeight, theme, japanese, flickMode, flickGuideLetters, customizationEnabled, customAppearance, liveConversion }
     init() {}
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
@@ -63,6 +65,7 @@ struct LayoutSettings: Codable, Equatable {
         flickGuideLetters = try values.decodeIfPresent(Bool.self, forKey: .flickGuideLetters) ?? true
         customizationEnabled = try values.decodeIfPresent(Bool.self, forKey: .customizationEnabled) ?? false
         customAppearance = try values.decodeIfPresent(CustomAppearance.self, forKey: .customAppearance) ?? CustomAppearance()
+        liveConversion = try values.decodeIfPresent(Bool.self, forKey: .liveConversion) ?? false
     }
 
     var isValid: Bool {

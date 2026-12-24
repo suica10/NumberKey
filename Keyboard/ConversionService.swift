@@ -91,13 +91,29 @@ actor ConversionService {
             return ([], .empty)
         }
         learningCandidates.removeAll()
-        let ranked = rankedCandidates(for: composition, converter: converter, context: context)
+        let ranked = rankedCandidates(for: composition, converter: converter, context: context, recordLearning: true)
         return (ranked, LearningTargets(candidates: learningCandidates))
     }
 
-    private func rankedCandidates(for composition: ComposingText, converter: KanaKanjiConverter, context: String) -> [String] {
+    /// ライブ変換のプレフィックス変換 (バッチK)。
+    /// 変換器＋リランク (同じ文脈条件付け) だけで先頭候補 1 件を返す。
+    /// learningCandidates は変更せず、newestGeneration も進めない (古い世代なら nil)。
+    func prefixTopCandidate(for prefixKana: String, generation: Int, context: String = "") -> String? {
+        if generation < newestGeneration {
+            return nil
+        }
+        guard !prefixKana.isEmpty else { return nil }
+        warmUp()
+        guard let converter else { return nil }
+        var prefixComposition = ComposingText()
+        prefixComposition.insertAtCursorPosition(prefixKana, inputStyle: .direct)
+        let ranked = rankedCandidates(for: prefixComposition, converter: converter, context: context, recordLearning: false)
+        return ranked.first
+    }
+
+    private func rankedCandidates(for composition: ComposingText, converter: KanaKanjiConverter, context: String, recordLearning: Bool) -> [String] {
         let convStart = ProcessInfo.processInfo.systemUptime
-        let visibleCandidates = fullInputCandidates(for: composition, converter: converter)
+        let visibleCandidates = fullInputCandidates(for: composition, converter: converter, recordLearning: recordLearning)
         let top = visibleCandidates.prefix(12).map { $0 }
         // LM v3: 文脈条件付きスコア (候補スパンの平均 logprob) に、変換器自身の
         // 順位プライア (-0.5/位) と常用漢字調整を重ねて最終順位にする。
@@ -144,7 +160,7 @@ actor ConversionService {
 
     /// 変換器に問い合わせ、入力全体に対応する候補だけを返す (部分確定で
     /// 後続を捨てる候補は出さない)。
-    private func fullInputCandidates(for composition: ComposingText, converter: KanaKanjiConverter) -> [String] {
+    private func fullInputCandidates(for composition: ComposingText, converter: KanaKanjiConverter, recordLearning: Bool) -> [String] {
         let results = converter.requestCandidates(composition, options: .init(
             N_best: 4,
             requireJapanesePrediction: .disabled,
@@ -165,7 +181,7 @@ actor ConversionService {
             var remainder = composition
             remainder.prefixComplete(composingCount: candidate.composingCount)
             guard remainder.isEmpty, seen.insert(candidate.text).inserted else { return nil }
-            if candidate.isLearningTarget { learningCandidates[candidate.text] = candidate }
+            if recordLearning, candidate.isLearningTarget { learningCandidates[candidate.text] = candidate }
             return candidate.text
         }
     }
