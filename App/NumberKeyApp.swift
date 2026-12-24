@@ -28,6 +28,7 @@ struct SettingsView: View {
     @State private var learningResetRequested = false
     @State private var learningResetRequestedGen = LearningResetStore().requestedGeneration
     @State private var learningResetAppliedGen = LearningResetStore().appliedGeneration
+    @State private var conversionDiag: ConversionDiagnosticsSnapshot? = ConversionDiagnosticsStore().load()
     @State private var keyboardActivated = KeyboardSettings.lastActivatedAt != nil
     /// 購入状態の表示は StoreKit の確認結果を優先し、未確認の間は共有フラグ側の判定を使う。
     private var displayState: PurchaseState { store.isPurchased ? .unlocked : gateState }
@@ -222,6 +223,11 @@ struct SettingsView: View {
                             .font(.footnote).foregroundStyle(.secondary)
                             .monospacedDigit()
                     }
+                    if let diag = conversionDiag {
+                        Text("変換診断: \(diag.rankingPath) (v3:\(diag.v3Loaded ? "Y" : "N") v2:\(diag.v2Loaded ? "Y" : "N")) main:\(diag.mainResultsCount) drop:\(diag.droppedCount) conv:\(diag.convertedCount) rescue:\(diag.rescueTriggered ? (diag.rescueRecovered ? "OK" : "0") : "-")")
+                            .font(.caption2).foregroundStyle(.secondary)
+                            .monospacedDigit()
+                    }
                     if learningResetRequested {
                         Text("リセットを受け付けました。次にキーボードを開いたときに反映されます。")
                             .font(.footnote).foregroundStyle(.secondary)
@@ -297,6 +303,7 @@ struct SettingsView: View {
         let resetStore = LearningResetStore()
         learningResetRequestedGen = resetStore.requestedGeneration
         learningResetAppliedGen = resetStore.appliedGeneration
+        conversionDiag = ConversionDiagnosticsStore().load()
     }
     /// このアプリの表示モードに対する現行パレット (ピッカーの初期値用)。
     private var standardPalette: KeyboardPalette { KeyboardPalette.standard(dark: colorScheme == .dark) }

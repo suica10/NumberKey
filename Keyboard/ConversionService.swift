@@ -29,6 +29,18 @@ struct LearningTargets: @unchecked Sendable {
     func contains(_ text: String) -> Bool { candidates[text] != nil }
 }
 
+/// 変換診断の数値・フラグのみのスナップショット (テキストは含まない, バッチK5)。
+struct ConversionDiagnostics: Equatable, Sendable {
+    var mainResultsCount: Int = 0
+    var droppedCount: Int = 0
+    var convertedCount: Int = 0
+    var rescueTriggered: Bool = false
+    var rescueRecovered: Bool = false
+    var rankingPath: String = "none"
+    var v3Loaded: Bool = false
+    var v2Loaded: Bool = false
+}
+
 /// The converter and its caches are confined to one actor; no text is sent off-device.
 /// キーボード拡張は shared をプロセスで1つだけ使う (バッチF §10 案A)。
 /// これにより ContextRerankScorer.shared の呼び出し元も1つの actor に
@@ -40,6 +52,8 @@ actor ConversionService {
     /// あるため、このファイル単体でビルドされる SwiftPM 検証ターゲットからは
     /// 直接参照できない。アプリ側が起動時に sink を差し込む (未設定なら無計測)。
     static var perfSink: ((String, Double) -> Void)?
+    /// 変換診断フック (件数・真偽値のみ、テキストなし, バッチK5)。
+    static var diagnosticSink: ((ConversionDiagnostics) -> Void)?
     /// 検証ターゲット用のスコアラ差し込み口 (perfSink と同じ事情):
     /// SwiftPM テストでは重みが Bundle.main に無いため RerankScorer.shared
     /// が nil になる。本番では常に nil で、shared が使われる。
@@ -52,10 +66,13 @@ actor ConversionService {
     /// リランク経路 (v3 / v2) に任意のスコアを注入してキャップ等の挙動を検証する。
     static var v3ScoreFunctionOverride: ((_ candidates: [String], _ context: String) -> [Float])?
     static var v2ScoreFunctionOverride: ((_ candidates: [String]) -> [Float])?
-    /// テスト用の初回候補差し込み口と救済クエリ実行回数カウンタ (本番では常に nil / 0, バッチK4)。
-    static var primaryCandidatesOverride: ((_ reading: String) -> [String]?)?
+    /// テスト用の初回候補差し込み口と救済クエリ実行回数カウンタ (本番では常に nil / 0, バッチK4/K5)。
+    static var primaryCandidatesOverride: ((_ reading: String) -> (candidates: [String], droppedCount: Int)?)?
     static var rescueQueryCount = 0
     private var converter: KanaKanjiConverter?
+    /// ライブ変換のプレフィックス変換 (.direct) 専用の独立セッション (バッチK5)。
+    /// 本変換 (.roman2kana) のデフォルトセッションと分離し、増分ラティスの破綻を防ぐ。
+    private var prefixSession: KanaKanjiConverter.ConversionSessionID?
     private var learningCandidates: [String: Candidate] = [:]
     /// 最後に受け付けた変換リクエストの世代。actor は直列実行なので、古い
     /// リクエストが実行順を待っている間に新しい入力が来ると、古い変換を
@@ -82,14 +99,21 @@ actor ConversionService {
     }
 
     func warmUp() {
-        if converter == nil { converter = .withDefaultDictionary() }
+        if converter == nil {
+            let created = KanaKanjiConverter.withDefaultDictionary()
+            converter = created
+            prefixSession = created.createSession()
+        } else if prefixSession == nil, let converter {
+            prefixSession = converter.createSession()
+        }
     }
 
     /// 学習データディレクトリ (NumberKey/KeyboardMemory) の中身を削除し、
-    /// 変換器インスタンスを破棄して再生成する (バッチK3: 学習リセット)。
+    /// 変換器インスタンスと専用プレフィックスセッションを破棄して再生成する (バッチK3 / K5)。
     func resetLearningData() {
         learningCandidates.removeAll()
         converter = nil
+        prefixSession = nil
         let fm = FileManager.default
         if let items = try? fm.contentsOfDirectory(at: memoryDirectoryURL, includingPropertiesForKeys: nil) {
             for item in items {
@@ -122,23 +146,25 @@ actor ConversionService {
             return ([], .empty)
         }
         learningCandidates.removeAll()
-        let ranked = rankedCandidates(for: composition, converter: converter, context: context, recordLearning: true)
+        let ranked = rankedCandidates(for: composition, converter: converter, context: context, recordLearning: true, emitDiagnostics: true)
         return (ranked, LearningTargets(candidates: learningCandidates))
     }
 
-    /// ライブ変換のプレフィックス変換 (バッチK)。
-    /// 変換器＋リランク (同じ文脈条件付け) だけで先頭候補 1 件を返す。
-    /// learningCandidates は変更せず、newestGeneration も進めない (古い世代なら nil)。
+    /// ライブ変換のプレフィックス変換 (バッチK / K5)。
+    /// 専用セッション (prefixSession) 内で変換器＋リランク (同じ文脈条件付け) だけを実行し先頭 1 件を返す。
+    /// 本変換セッションの増分ラティスへ干渉せず、learningCandidates・newestGeneration も変更しない。
     func prefixTopCandidate(for prefixKana: String, generation: Int, context: String = "") -> String? {
         if generation < newestGeneration {
             return nil
         }
         guard !prefixKana.isEmpty else { return nil }
         warmUp()
-        guard let converter else { return nil }
+        guard let converter, let prefixSession else { return nil }
         var prefixComposition = ComposingText()
         prefixComposition.insertAtCursorPosition(prefixKana, inputStyle: .direct)
-        let ranked = rankedCandidates(for: prefixComposition, converter: converter, context: context, recordLearning: false)
+        let ranked = (try? converter.withSession(prefixSession) {
+            rankedCandidates(for: prefixComposition, converter: converter, context: context, recordLearning: false, emitDiagnostics: false)
+        }) ?? []
         return ranked.first
     }
 
@@ -155,7 +181,20 @@ actor ConversionService {
         candidate == reading || candidate == katakanaReading
     }
 
-    /// 無変換候補 (読みそのまま / 全カタカナ変換) のリランク順位キャップ (バッチK2 / K3)。
+    /// 非有限スコア (NaN / ±inf) をキャップ・ソート前に有限値へ正規化する (バッチK5)。
+    /// 全要素が非有限なら -Float(rank) にフォールバックし、一部が非有限なら
+    /// 有限最小値より十分に低い有限値へ落とす。
+    static func sanitizeAdjustedScores(_ scores: [Float]) -> [Float] {
+        let finiteScores = scores.filter { $0.isFinite }
+        guard let minFinite = finiteScores.min() else {
+            return scores.indices.map { -Float($0) }
+        }
+        let candidateFloor = minFinite - 1000.0
+        let floorValue: Float = candidateFloor.isFinite ? candidateFloor : -1e30
+        return scores.map { $0.isFinite ? $0 : floorValue }
+    }
+
+    /// 無変換候補 (読みそのまま / 全カタカナ変換) のリランク順位キャップ (バッチK2 / K3 / K5)。
     /// - 読みの非 ASCII 文字数 >= 8 かつ変換済み候補が 1 件以上ある場合:
     ///   変換器ランク 0 を含む全ての無変換候補を、最良の変換済み候補の調整後スコア未満へキャップする。
     ///   変換済み候補が 1 件も無ければ順序を変えない。
@@ -166,19 +205,20 @@ actor ConversionService {
         guard candidates.count > 1, !reading.isEmpty else {
             return Array(candidates.indices)
         }
+        let sanitized = sanitizeAdjustedScores(adjustedScores)
         let katakanaReading = reading.applyingTransform(.hiraganaToKatakana, reverse: false) ?? reading
         let isNoConv = candidates.map {
             isNoConversionCandidate($0, reading: reading, katakanaReading: katakanaReading)
         }
-        var capped = adjustedScores
+        var capped = sanitized
 
         if readingKanaLength(reading) >= longReadingCapThreshold {
             var bestConvertedScore: Float?
-            for i in candidates.indices where !isNoConv[i] && adjustedScores[i].isFinite {
+            for i in candidates.indices where !isNoConv[i] {
                 if let current = bestConvertedScore {
-                    if adjustedScores[i] > current { bestConvertedScore = adjustedScores[i] }
+                    if sanitized[i] > current { bestConvertedScore = sanitized[i] }
                 } else {
-                    bestConvertedScore = adjustedScores[i]
+                    bestConvertedScore = sanitized[i]
                 }
             }
             if let ceiling = bestConvertedScore {
@@ -188,18 +228,16 @@ actor ConversionService {
                 }
             }
         } else {
-            let rank0Score = adjustedScores[0]
-            if rank0Score.isFinite {
-                let capLimit = rank0Score.nextDown
-                for i in 1..<candidates.count where isNoConv[i] && capped[i] >= rank0Score {
-                    capped[i] = capLimit
-                }
+            let rank0Score = sanitized[0]
+            let capLimit = rank0Score.nextDown
+            for i in 1..<candidates.count where isNoConv[i] && capped[i] >= rank0Score {
+                capped[i] = capLimit
             }
         }
 
         return candidates.indices.sorted { a, b in
             if capped[a] != capped[b] { return capped[a] > capped[b] }
-            if adjustedScores[a] != adjustedScores[b] { return adjustedScores[a] > adjustedScores[b] }
+            if sanitized[a] != sanitized[b] { return sanitized[a] > sanitized[b] }
             return a < b
         }
     }
@@ -241,128 +279,138 @@ actor ConversionService {
         return Array(merged.prefix(limit))
     }
 
-    private func rankedCandidates(for composition: ComposingText, converter: KanaKanjiConverter, context: String, recordLearning: Bool) -> [String] {
+    private func rankedCandidates(for composition: ComposingText, converter: KanaKanjiConverter, context: String, recordLearning: Bool, emitDiagnostics: Bool) -> [String] {
         let convStart = ProcessInfo.processInfo.systemUptime
         let reading = composition.convertTarget
-        let visibleCandidates: [String]
+        let primary: (candidates: [String], mainResultsCount: Int, droppedCount: Int)
         if let overridden = Self.primaryCandidatesOverride?(reading) {
-            visibleCandidates = overridden
+            primary = (overridden.candidates, overridden.candidates.count + overridden.droppedCount, overridden.droppedCount)
         } else {
-            visibleCandidates = fullInputCandidates(for: composition, converter: converter, recordLearning: recordLearning)
+            primary = fullInputCandidates(for: composition, converter: converter, recordLearning: recordLearning)
         }
-        var top = visibleCandidates.prefix(12).map { $0 }
-        // 飢餓救済 (バッチK4): 長い読み (>= 8) で変換済み候補が 0 件なら、学習無効 + N_best=10 で
-        // 再問い合わせし、得られた変換済み候補だけをリランク・キャップ前に統合する (学習対象には記録しない)。
-        var didRescue = false
+        var top = primary.candidates.prefix(12).map { $0 }
+        // 安全網としての飢餓救済 (バッチK5): 長い読み (>= 8) で変換済み候補が 0 件、かつ
+        // fullInput フィルタで 1 件以上落ちていた場合に限り、stopComposition() でセッションの
+        // ラティスをリセットして 1 回だけ再問い合わせし、変換済み候補を統合する (学習対象外)。
+        var rescueTriggered = false
+        var rescueRecovered = false
         if Self.readingKanaLength(reading) >= Self.longReadingCapThreshold,
+           primary.droppedCount > 0,
            Self.isStarvedOfConvertedCandidates(top, reading: reading) {
+            rescueTriggered = true
             Self.rescueQueryCount += 1
+            converter.stopComposition()
             let rescued = fullInputCandidates(
                 for: composition,
                 converter: converter,
-                recordLearning: false,
-                nBest: 10,
-                useLearning: false
+                recordLearning: false
             )
             let merged = Self.mergeRescuedConvertedCandidates(
                 original: top,
-                rescued: rescued,
+                rescued: rescued.candidates,
                 reading: reading,
                 limit: 12
             )
             if merged != top {
                 top = merged
-                didRescue = true
+                rescueRecovered = true
             }
         }
+
+        let v3Loaded = (Self.contextScorerOverride ?? ContextRerankScorer.shared) != nil
+        let v2Loaded = (Self.scorerOverride ?? RerankScorer.shared) != nil
+        let rankingPath: String
+        let reranked: [String]
+
         // LM v3: 文脈条件付きスコア (候補スパンの平均 logprob) に、変換器自身の
         // 順位プライア (-0.5/位) と常用漢字調整を重ねて最終順位にする。
-        // 係数はオフライン評価で検証済み (dev で決定: test top1 0.902、
-        // 素の順序 0.824 / v2 経路 0.650)。検証用差し込み口 (scorerOverride /
-        // v2ScoreFunctionOverride) が設定されている場合は v2 経路を優先し、
-        // テストの意味を変えない。
         if Self.scorerOverride == nil && Self.v2ScoreFunctionOverride == nil,
            let scores: [Float] = Self.v3ScoreFunctionOverride?(top, context)
                ?? (Self.contextScorerOverride ?? ContextRerankScorer.shared)?.score(top, context: context) {
+            rankingPath = "v3"
             let joyo = JoyoKanji.shared
             let adjusted = top.indices.map { i in
                 scores[i] + (joyo?.adjustment(for: top[i]) ?? 0) - 0.5 * Float(i)
             }
             let order = Self.cappedOrder(candidates: top, adjustedScores: adjusted, reading: reading)
-            let reranked = order.map { top[$0] }
-            Self.perfSink?("conv", (ProcessInfo.processInfo.systemUptime - convStart) * 1000)
-            return reranked
-        }
-        // AI リランク: 学習済み LM で候補を並べ替える (評価で top-1 76.0%→86.5%)。
-        // モデルが読み込めなければ従来の順序のまま。計測 (conv) は変換+並べ替え
-        // の合計 — 利用者体感に効くのはサービス全体の時間だから。
-        guard let scores: [Float] = Self.v2ScoreFunctionOverride?(top)
-            ?? (Self.scorerOverride ?? RerankScorer.shared)?.score(top) else {
-            let fallback: [String]
-            if didRescue {
-                let order = Self.cappedOrder(
-                    candidates: top,
-                    adjustedScores: top.indices.map { -Float($0) },
-                    reading: reading
-                )
-                fallback = order.map { top[$0] }
-            } else {
-                fallback = top
+            reranked = order.map { top[$0] }
+        } else if let scores: [Float] = Self.v2ScoreFunctionOverride?(top)
+            ?? (Self.scorerOverride ?? RerankScorer.shared)?.score(top) {
+            rankingPath = "v2"
+            let joyo = JoyoKanji.shared
+            let adjusted = top.indices.map { i in
+                scores[i] + (joyo?.adjustment(for: top[i], penaltyExempt: false) ?? 0)
             }
-            Self.perfSink?("conv", (ProcessInfo.processInfo.systemUptime - convStart) * 1000)
-            return fallback
+            let order = Self.cappedOrder(candidates: top, adjustedScores: adjusted, reading: reading)
+            reranked = order.map { top[$0] }
+        } else {
+            rankingPath = "none"
+            let order = Self.cappedOrder(
+                candidates: top,
+                adjustedScores: top.indices.map { -Float($0) },
+                reading: reading
+            )
+            reranked = order.map { top[$0] }
         }
-        // 常用漢字ボーナス: LM スコアに字種の調整を加えて最終順位にする
-        // (JoyoKanji 参照)。ペナルティ免除は渡さない。以前は
-        // learningCandidates のキーを免除していたが、その集合は
-        // 「ユーザーが実際に選んで学習した候補」ではなく、変換器が
-        // isLearningTarget を立てた候補の集合であり、辞書候補のほぼ
-        // 全てが該当する (実測: 「くるま」上位12件すべて true)。
-        // そのため常用外候補へのペナルティが実機で丸ごと無効化されて
-        // いた (ビルド60〜63)。learningCandidates は learn() での
-        // 学習確定のためにだけ使う。
-        let joyo = JoyoKanji.shared
-        let adjusted = top.indices.map { i in
-            scores[i] + (joyo?.adjustment(for: top[i], penaltyExempt: false) ?? 0)
+
+        if emitDiagnostics, let sink = Self.diagnosticSink {
+            let katakanaReading = reading.applyingTransform(.hiraganaToKatakana, reverse: false) ?? reading
+            let convertedCount = reranked.filter {
+                !Self.isNoConversionCandidate($0, reading: reading, katakanaReading: katakanaReading)
+            }.count
+            sink(ConversionDiagnostics(
+                mainResultsCount: primary.mainResultsCount,
+                droppedCount: primary.droppedCount,
+                convertedCount: convertedCount,
+                rescueTriggered: rescueTriggered,
+                rescueRecovered: rescueRecovered,
+                rankingPath: rankingPath,
+                v3Loaded: v3Loaded,
+                v2Loaded: v2Loaded
+            ))
         }
-        let order = Self.cappedOrder(candidates: top, adjustedScores: adjusted, reading: reading)
-        let reranked = order.map { top[$0] }
         Self.perfSink?("conv", (ProcessInfo.processInfo.systemUptime - convStart) * 1000)
         return reranked
     }
 
     /// 変換器に問い合わせ、入力全体に対応する候補だけを返す (部分確定で
-    /// 後続を捨てる候補は出さない)。
+    /// 後続を捨てる候補は出さない)。フィルタで落とした件数も返す (バッチK5)。
     private func fullInputCandidates(
         for composition: ComposingText,
         converter: KanaKanjiConverter,
-        recordLearning: Bool,
-        nBest: Int = 4,
-        useLearning: Bool = true
-    ) -> [String] {
+        recordLearning: Bool
+    ) -> (candidates: [String], mainResultsCount: Int, droppedCount: Int) {
         let results = converter.requestCandidates(composition, options: .init(
-            N_best: nBest,
+            N_best: 4,
             requireJapanesePrediction: .disabled,
             requireEnglishPrediction: .disabled,
             keyboardLanguage: .ja_JP,
             englishCandidateInRoman2KanaInput: false,
-            learningType: useLearning ? .inputAndOutput : .nothing,
+            learningType: .inputAndOutput,
             memoryDirectoryURL: memoryDirectoryURL,
             sharedContainerURL: memoryDirectoryURL,
             textReplacer: .empty,
             specialCandidateProviders: [],
+            typoCorrectionMode: .enabled,
             metadata: .init(versionString: "NumberKey 0.3.2")
         ))
         var seen = Set<String>()
-        return results.mainResults.compactMap { candidate -> String? in
-            guard candidate.inputable, !candidate.text.isEmpty else { return nil }
+        var kept: [String] = []
+        var dropped = 0
+        for candidate in results.mainResults {
+            guard candidate.inputable, !candidate.text.isEmpty else { continue }
             // Only offer full-input candidates: committing a prefix must not discard the suffix.
             var remainder = composition
             remainder.prefixComplete(composingCount: candidate.composingCount)
-            guard remainder.isEmpty, seen.insert(candidate.text).inserted else { return nil }
+            guard remainder.isEmpty else {
+                dropped += 1
+                continue
+            }
+            guard seen.insert(candidate.text).inserted else { continue }
             if recordLearning, candidate.isLearningTarget { learningCandidates[candidate.text] = candidate }
-            return candidate.text
+            kept.append(candidate.text)
         }
+        return (kept, results.mainResults.count, dropped)
     }
 
     /// 直近の変換結果から学習する (従来の経路。直後に次の変換が走ると

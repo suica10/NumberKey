@@ -714,47 +714,54 @@ final class LiveConversionTests: XCTestCase {
             ConversionService.rescueQueryCount = 0
         }
 
-        // 1. Starved long reading (only no-conversion candidates) triggers rescue & puts converted first
+        // 1. Starved long reading with dropped candidates triggers stopComposition + 1 re-query & puts converted first
         ConversionService.rescueQueryCount = 0
-        ConversionService.primaryCandidatesOverride = { _ in [katakana, reading] }
+        ConversionService.primaryCandidatesOverride = { _ in (candidates: [katakana, reading], droppedCount: 3) }
         ConversionService.v3ScoreFunctionOverride = { candidates, _ in
             candidates.map { ($0 == katakana || $0 == reading) ? 100.0 : -6.0 }
         }
         let convResult = await service.conversion(for: comp, generation: ConversionGeneration.shared.next())
         XCTAssertNotNil(convResult)
         let rescuedList = convResult!.candidates
-        XCTAssertEqual(ConversionService.rescueQueryCount, 1, "Rescue query must run once when starved")
+        XCTAssertEqual(ConversionService.rescueQueryCount, 1, "Rescue query must run once when starved with dropped > 0")
         XCTAssertNotEqual(rescuedList.first, katakana, "Converted candidate must rank first after rescue + cap")
         XCTAssertNotEqual(rescuedList.first, reading, "Hiragana must not rank first after rescue + cap")
         // Rescue candidates must NOT be recorded as learning targets
         XCTAssertFalse(convResult!.learning.contains(rescuedList.first!), "Rescued candidate must not be a learning target")
 
-        // 2. Prefix conversion path likewise rescues starved long reading
+        // 2. Prefix conversion path likewise rescues starved long reading when dropped > 0
         ConversionService.rescueQueryCount = 0
         let rescuedPrefix = await service.prefixTopCandidate(for: reading, generation: ConversionGeneration.shared.next())
-        XCTAssertEqual(ConversionService.rescueQueryCount, 1, "Prefix path must trigger rescue when starved")
+        XCTAssertEqual(ConversionService.rescueQueryCount, 1, "Prefix path must trigger rescue when starved with dropped > 0")
         XCTAssertNotNil(rescuedPrefix)
         XCTAssertNotEqual(rescuedPrefix, katakana)
         XCTAssertNotEqual(rescuedPrefix, reading)
 
-        // 3. Rescue NOT triggered when a converted candidate already exists
+        // 3. Rescue NOT triggered when droppedCount == 0 (nothing dropped by full-input filter)
         ConversionService.rescueQueryCount = 0
-        ConversionService.primaryCandidatesOverride = { _ in ["ライブ変換便利だよね", katakana, reading] }
+        ConversionService.primaryCandidatesOverride = { _ in (candidates: [katakana, reading], droppedCount: 0) }
+        let noDropResult = await service.candidates(for: comp, generation: ConversionGeneration.shared.next())
+        XCTAssertEqual(ConversionService.rescueQueryCount, 0, "Rescue must not run when droppedCount == 0")
+        XCTAssertEqual(noDropResult, [katakana, reading])
+
+        // 4. Rescue NOT triggered when a converted candidate already exists
+        ConversionService.rescueQueryCount = 0
+        ConversionService.primaryCandidatesOverride = { _ in (candidates: ["ライブ変換便利だよね", katakana, reading], droppedCount: 2) }
         let normalResult = await service.candidates(for: comp, generation: ConversionGeneration.shared.next())
         XCTAssertEqual(ConversionService.rescueQueryCount, 0, "Rescue must not run when converted candidate exists")
         XCTAssertEqual(normalResult?.first, "ライブ変換便利だよね")
 
-        // 4. Rescue NOT triggered for short reading (< 8 non-ASCII chars)
+        // 5. Rescue NOT triggered for short reading (< 8 non-ASCII chars)
         let shortReading = "いんたーねっと" // 7 chars
         var shortComp = ComposingText()
         shortComp.insertAtCursorPosition(shortReading, inputStyle: .direct)
         ConversionService.rescueQueryCount = 0
-        ConversionService.primaryCandidatesOverride = { _ in ["インターネット", shortReading] }
+        ConversionService.primaryCandidatesOverride = { _ in (candidates: ["インターネット", shortReading], droppedCount: 2) }
         let shortResult = await service.candidates(for: shortComp, generation: ConversionGeneration.shared.next())
         XCTAssertEqual(ConversionService.rescueQueryCount, 0, "Rescue must not run for readings < 8")
         XCTAssertEqual(shortResult, ["インターネット", shortReading])
 
-        // 5. Merge helper returns original list unchanged when rescue also yields no converted candidate
+        // 6. Merge helper returns original list unchanged when rescue also yields no converted candidate
         let unchanged = ConversionService.mergeRescuedConvertedCandidates(
             original: [katakana, reading],
             rescued: [katakana, reading],
@@ -809,5 +816,90 @@ final class LiveConversionTests: XCTestCase {
         XCTAssertEqual(appliedCount, 2)
         XCTAssertEqual(resetStore.requestedGeneration, 2)
         XCTAssertEqual(resetStore.appliedGeneration, 2)
+    }
+
+    // MARK: 12. Batch K5 device-path regression (romaji + prefixTopCandidate interleaving)
+
+    func testDevicePathRomajiPrefixInterleavingKeepsConvertedFirst() async {
+        let cases: [(romaji: String, reading: String, katakana: String)] = [
+            ("raibuhenkanbenridayone", "らいぶへんかんべんりだよね", "ライブヘンカンベンリダヨネ"),
+            ("ashitahaasunokaze", "あしたはあすのかぜ", "アシタハアスノカゼ"),
+            ("hanashikotobaniyowainokana", "はなしことばによわいのかな", "ハナシコトバニヨワイノカナ"),
+        ]
+
+        for item in cases {
+            let service = ConversionService()
+            var composition = ComposingText()
+            var lastCandidates: [String] = []
+
+            for ch in item.romaji {
+                composition.insertAtCursorPosition(String(ch), inputStyle: .roman2kana)
+                let gen = ConversionGeneration.shared.next()
+                let res = await service.conversion(for: composition, generation: gen, context: "")
+                lastCandidates = res?.candidates ?? []
+
+                let split = LiveConversion.splitTail(composition.convertTarget)
+                if !split.tail.isEmpty && !LiveConversion.isBelowConversionThreshold(split) {
+                    _ = await service.prefixTopCandidate(for: split.prefix, generation: gen, context: "")
+                }
+            }
+
+            XCTAssertEqual(composition.convertTarget, item.reading)
+            XCTAssertFalse(lastCandidates.isEmpty, "Expected candidates for \(item.reading)")
+            XCTAssertNotEqual(lastCandidates.first, item.katakana, "Must not rank katakana first for \(item.reading); got \(lastCandidates)")
+            XCTAssertNotEqual(lastCandidates.first, item.reading, "Must not rank hiragana first for \(item.reading); got \(lastCandidates)")
+        }
+    }
+
+    func testNoScorerCapNonFiniteSanitizationAndDiagnosticsStore() async {
+        // 1. No-scorer fallback path unconditionally applies cappedOrder for long reading
+        let service = ConversionService()
+        let reading = "あしたはあすのかぜ"
+        let katakana = "アシタハアスノカゼ"
+        var comp = ComposingText()
+        comp.insertAtCursorPosition(reading, inputStyle: .direct)
+
+        ConversionService.v3ScoreFunctionOverride = nil
+        ConversionService.v2ScoreFunctionOverride = nil
+        ConversionService.scorerOverride = nil
+        ConversionService.contextScorerOverride = nil
+        ConversionService.primaryCandidatesOverride = { _ in
+            (candidates: [katakana, "明日は明日の風", reading], droppedCount: 0)
+        }
+        var capturedDiag: ConversionDiagnostics?
+        ConversionService.diagnosticSink = { capturedDiag = $0 }
+        defer {
+            ConversionService.primaryCandidatesOverride = nil
+            ConversionService.diagnosticSink = nil
+        }
+
+        let noScorer = await service.candidates(for: comp, generation: ConversionGeneration.shared.next()) ?? []
+        XCTAssertEqual(noScorer.first, "明日は明日の風", "No-scorer fallback must cap rank-0 katakana on long reading")
+        XCTAssertEqual(capturedDiag?.rankingPath, "none")
+        XCTAssertEqual(capturedDiag?.convertedCount, 1)
+        XCTAssertEqual(capturedDiag?.rescueTriggered, false)
+
+        // 2. Non-finite scores (NaN / +inf / -inf) are sanitized deterministically
+        let cands = ["アシタハアスノカゼ", "明日は明日の風", "明日は明日の風邪"]
+        let mixedScores: [Float] = [.infinity, -5.0, .nan]
+        let mixedOrder = ConversionService.cappedOrder(candidates: cands, adjustedScores: mixedScores, reading: reading)
+        XCTAssertEqual(mixedOrder.map { cands[$0] }, ["明日は明日の風", "アシタハアスノカゼ", "明日は明日の風邪"])
+
+        let allNonFinite: [Float] = [.nan, .infinity, -.infinity]
+        let allNFOrder = ConversionService.cappedOrder(candidates: cands, adjustedScores: allNonFinite, reading: reading)
+        // All-non-finite falls back to -rank [-0, -1, -2], then long-reading cap demotes rank-0 katakana below rank-1 converted
+        XCTAssertEqual(allNFOrder.map { cands[$0] }, ["明日は明日の風", "アシタハアスノカゼ", "明日は明日の風邪"])
+
+        // 3. Diagnostics store round-trips counts/booleans cleanly
+        let suiteName = "jp.onejpkey.NumberKey.test.k5diag.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let store = ConversionDiagnosticsStore(defaults: defaults)
+        let snap = ConversionDiagnosticsSnapshot(
+            mainResultsCount: 8, droppedCount: 2, convertedCount: 4,
+            rescueTriggered: true, rescueRecovered: true, rankingPath: "v3", v3Loaded: true, v2Loaded: true
+        )
+        store.record(snap)
+        XCTAssertEqual(store.load(), snap)
     }
 }

@@ -199,3 +199,34 @@ struct LearningResetStore {
         return true
     }
 }
+
+/// 変換診断の共有スナップショット (件数・真偽値のみ、ユーザーテキストは一切保存しない, バッチK5)。
+struct ConversionDiagnosticsSnapshot: Codable, Equatable {
+    var mainResultsCount: Int = 0
+    var droppedCount: Int = 0
+    var convertedCount: Int = 0
+    var rescueTriggered: Bool = false
+    var rescueRecovered: Bool = false
+    var rankingPath: String = "none"
+    var v3Loaded: Bool = false
+    var v2Loaded: Bool = false
+}
+
+struct ConversionDiagnosticsStore {
+    static let storageKey = "conversionDiagnostics.v1"
+    private let defaults: UserDefaults
+
+    init(defaults: UserDefaults? = nil) {
+        self.defaults = defaults ?? UserDefaults(suiteName: LearningResetStore.appGroupID) ?? .standard
+    }
+
+    func load() -> ConversionDiagnosticsSnapshot? {
+        guard let data = defaults.data(forKey: Self.storageKey) else { return nil }
+        return try? JSONDecoder().decode(ConversionDiagnosticsSnapshot.self, from: data)
+    }
+
+    func record(_ snapshot: ConversionDiagnosticsSnapshot) {
+        guard let data = try? JSONEncoder().encode(snapshot) else { return }
+        defaults.set(data, forKey: Self.storageKey)
+    }
+}

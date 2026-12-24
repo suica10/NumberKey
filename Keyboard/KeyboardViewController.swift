@@ -332,6 +332,20 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         view.addSubview(backgroundScrimView)
         // 変換時間の計測は PerfProbe に集約する (ConversionService 側のコメント参照)。
         ConversionService.perfSink = { name, ms in PerfProbe.shared.recordElapsed(name, ms: ms) }
+        ConversionService.diagnosticSink = { diag in
+            ConversionDiagnosticsStore().record(
+                ConversionDiagnosticsSnapshot(
+                    mainResultsCount: diag.mainResultsCount,
+                    droppedCount: diag.droppedCount,
+                    convertedCount: diag.convertedCount,
+                    rescueTriggered: diag.rescueTriggered,
+                    rescueRecovered: diag.rescueRecovered,
+                    rankingPath: diag.rankingPath,
+                    v3Loaded: diag.v3Loaded,
+                    v2Loaded: diag.v2Loaded
+                )
+            )
+        }
         KeyboardSettings.migrateLegacyExtensionPreferences()
         // 英単語リスト（約1MB）の読み込みは起動処理を止めないよう非同期で行う。
         // 起動が重いとアップデート直後の初回表示で iOS に見限られ、代わりに
