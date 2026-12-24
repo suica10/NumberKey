@@ -26,9 +26,6 @@ struct SettingsView: View {
     @State private var showSetupGuide = false
     @State private var showLearningResetConfirm = false
     @State private var learningResetRequested = false
-    @State private var learningResetRequestedGen = LearningResetStore().requestedGeneration
-    @State private var learningResetAppliedGen = LearningResetStore().appliedGeneration
-    @State private var conversionDiag: ConversionDiagnosticsSnapshot? = ConversionDiagnosticsStore().load()
     @State private var keyboardActivated = KeyboardSettings.lastActivatedAt != nil
     /// 購入状態の表示は StoreKit の確認結果を優先し、未確認の間は共有フラグ側の判定を使う。
     private var displayState: PurchaseState { store.isPurchased ? .unlocked : gateState }
@@ -215,19 +212,6 @@ struct SettingsView: View {
                     Button("学習をリセット", role: .destructive) {
                         showLearningResetConfirm = true
                     }
-                    HStack {
-                        Text("学習リセット世代")
-                            .font(.footnote).foregroundStyle(.secondary)
-                        Spacer()
-                        Text("要求 \(learningResetRequestedGen) / 適用 \(learningResetAppliedGen)")
-                            .font(.footnote).foregroundStyle(.secondary)
-                            .monospacedDigit()
-                    }
-                    if let diag = conversionDiag {
-                        Text("変換診断: \(diag.rankingPath) (v3:\(diag.v3Loaded ? "Y" : "N") v2:\(diag.v2Loaded ? "Y" : "N")) main:\(diag.mainResultsCount) drop:\(diag.droppedCount) conv:\(diag.convertedCount) rescue:\(diag.rescueTriggered ? (diag.rescueRecovered ? "OK" : "0") : "-")")
-                            .font(.caption2).foregroundStyle(.secondary)
-                            .monospacedDigit()
-                    }
                     if learningResetRequested {
                         Text("リセットを受け付けました。次にキーボードを開いたときに反映されます。")
                             .font(.footnote).foregroundStyle(.secondary)
@@ -267,7 +251,6 @@ struct SettingsView: View {
                 Button("リセットする", role: .destructive) {
                     LearningResetStore().requestReset()
                     learningResetRequested = true
-                    refreshLearningResetGenerations()
                 }
                 Button("キャンセル", role: .cancel) {}
             } message: {
@@ -277,7 +260,6 @@ struct SettingsView: View {
             .task {
                 userDictCount = UserDictionaryStore().entries.count
                 packEnabled = DictionaryPackID.allCases.reduce(into: [:]) { $0[$1] = packStore.isEnabled($1) }
-                refreshLearningResetGenerations()
                 await store.refresh()
                 // 購入確認で unlocked フラグが書かれた可能性があるので判定し直す。
                 gateState = PurchaseGate.currentState()
@@ -291,19 +273,12 @@ struct SettingsView: View {
             .onAppear {
                 userDictCount = UserDictionaryStore().entries.count
                 keyboardActivated = KeyboardSettings.lastActivatedAt != nil
-                refreshLearningResetGenerations()
                 if backgroundPreviewImage == nil, let name = layout.customAppearance.backgroundImageFileName {
                     backgroundPreviewImage = KeyboardBackgroundImageStore.loadImage(fileName: name)
                 }
                 if !setupGuideSeen { showSetupGuide = true }
             }
         }
-    }
-    private func refreshLearningResetGenerations() {
-        let resetStore = LearningResetStore()
-        learningResetRequestedGen = resetStore.requestedGeneration
-        learningResetAppliedGen = resetStore.appliedGeneration
-        conversionDiag = ConversionDiagnosticsStore().load()
     }
     /// このアプリの表示モードに対する現行パレット (ピッカーの初期値用)。
     private var standardPalette: KeyboardPalette { KeyboardPalette.standard(dark: colorScheme == .dark) }
