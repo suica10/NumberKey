@@ -91,14 +91,86 @@ final class LiveConversionTests: XCTestCase {
         XCTAssertEqual(state.onConversionResult(convertTarget: "きょうきょ", pipelineTop: "京急", prefixTop: nil), "京急")
     }
 
-    func testFlickFirstCharHasNoPreviousDisplayThenNeverFlashesKana() {
+    func testFlickFirstCharUnconvertedThen1To2TransitionNeverFlashesKana() {
         var state = LiveDisplayState()
-        // First flick kana: no previous display yet -> shows kana until first result
+        // 1 kana ("あ"): stays unconverted even when conversion result ("亜") arrives (K2)
         XCTAssertEqual(state.onCompositionChanged(convertTarget: "あ"), "あ")
-        XCTAssertEqual(state.onConversionResult(convertTarget: "あ", pipelineTop: "亜", prefixTop: nil), "亜")
-        // Next flick kana: keeps "亜" until result arrives (no flash back to "あめ")
-        XCTAssertEqual(state.onCompositionChanged(convertTarget: "あめ"), "亜")
+        XCTAssertEqual(state.onConversionResult(convertTarget: "あ", pipelineTop: "亜", prefixTop: nil), "あ")
+        // 1 -> 2 kana ("あめ"): holds "あ" until result arrives (no flash to "あめ")
+        XCTAssertEqual(state.onCompositionChanged(convertTarget: "あめ"), "あ")
+        // Result arrives -> jumps directly "あ" -> "雨" in one step
         XCTAssertEqual(state.onConversionResult(convertTarget: "あめ", pipelineTop: "雨", prefixTop: nil), "雨")
+        // 2 -> 3 kana ("あめふ"): holds "雨" until result arrives (no flash back to kana)
+        XCTAssertEqual(state.onCompositionChanged(convertTarget: "あめふ"), "雨")
+        XCTAssertEqual(state.onConversionResult(convertTarget: "あめふ", pipelineTop: "雨降", prefixTop: nil), "雨降")
+    }
+
+    func testFirstCharacterUnconvertedDisplayAndCommit() {
+        // 1 kana with no tail: unconverted regardless of pipelineTop
+        let oneKana = LiveConversion.splitTail("あ")
+        XCTAssertEqual(
+            LiveConversion.composeDisplay(split: oneKana, pipelineTop: "亜", prefixTop: nil),
+            LiveConversion.DisplayResult(convertedPart: "あ", displayText: "あ")
+        )
+        // 1 kana with tail: unconverted regardless of prefixTop
+        let oneKanaTail = LiveConversion.splitTail("あk")
+        XCTAssertEqual(
+            LiveConversion.composeDisplay(split: oneKanaTail, pipelineTop: "亜k", prefixTop: "亜"),
+            LiveConversion.DisplayResult(convertedPart: "あ", displayText: "あk")
+        )
+        // 2 kana live-converts as before
+        let twoKana = LiveConversion.splitTail("あめ")
+        XCTAssertEqual(
+            LiveConversion.composeDisplay(split: twoKana, pipelineTop: "雨", prefixTop: nil),
+            LiveConversion.DisplayResult(convertedPart: "雨", displayText: "雨")
+        )
+
+        // QWERTY 1 -> 2 transition ("あ" -> "あm" -> "あめ") holds "あm" without flashing "あめ"
+        var qwerty = LiveDisplayState()
+        XCTAssertEqual(qwerty.onCompositionChanged(convertTarget: "a"), "a")
+        XCTAssertEqual(qwerty.onCompositionChanged(convertTarget: "あ"), "あ")
+        XCTAssertEqual(qwerty.onConversionResult(convertTarget: "あ", pipelineTop: "亜", prefixTop: nil), "あ")
+        XCTAssertEqual(qwerty.onCompositionChanged(convertTarget: "あm"), "あm")
+        XCTAssertEqual(qwerty.onCompositionChanged(convertTarget: "あめ"), "あm")
+        XCTAssertEqual(qwerty.onConversionResult(convertTarget: "あめ", pipelineTop: "雨", prefixTop: nil), "雨")
+
+        // Enter on 1 kana commits kana with learnEligible == false
+        var state = LiveDisplayState()
+        _ = state.onCompositionChanged(convertTarget: "あ")
+        _ = state.onConversionResult(convertTarget: "あ", pipelineTop: "亜", prefixTop: nil)
+        XCTAssertEqual(
+            LiveConversion.resolveCommit(
+                convertTarget: "あ",
+                conversionReady: true,
+                pipelineTop: "亜",
+                liveState: state
+            ),
+            LiveConversion.CommitResolution(text: "あ", learnEligible: false)
+        )
+
+        // Enter on 1 kana + trailing 'n' resolves n -> ん with learnEligible == false
+        _ = state.onCompositionChanged(convertTarget: "あn")
+        XCTAssertEqual(
+            LiveConversion.resolveCommit(
+                convertTarget: "あn",
+                conversionReady: true,
+                pipelineTop: "亜n",
+                liveState: state
+            ),
+            LiveConversion.CommitResolution(text: "あん", learnEligible: false)
+        )
+
+        // Enter on 1 kana + other tail commits kana + tail with learnEligible == false
+        _ = state.onCompositionChanged(convertTarget: "あk")
+        XCTAssertEqual(
+            LiveConversion.resolveCommit(
+                convertTarget: "あk",
+                conversionReady: true,
+                pipelineTop: "亜k",
+                liveState: state
+            ),
+            LiveConversion.CommitResolution(text: "あk", learnEligible: false)
+        )
     }
 
     // MARK: 4. Commit text resolution
@@ -283,5 +355,140 @@ final class LiveConversionTests: XCTestCase {
         }(), generation: newerGen)
         let stale = await service.prefixTopCandidate(for: "きょう", generation: gen, context: "")
         XCTAssertNil(stale)
+    }
+
+    // MARK: 9. Batch K2 rerank cap for no-conversion candidates
+
+    func testCappedOrderUnitTailAndRelativeOrder() {
+        // Tail form: ライブヘンカn vs reading らいぶへんかn must be capped below rank 0
+        let tailCandidates = ["ライブ変換n", "ライブ変かn", "ライブヘンカn", "らいぶへんかn"]
+        let tailScores: [Float] = [-6.0, -7.0, -2.0, -3.0]
+        let tailOrder = ConversionService.cappedOrder(
+            candidates: tailCandidates,
+            adjustedScores: tailScores,
+            reading: "らいぶへんかn"
+        )
+        let tailResult = tailOrder.map { tailCandidates[$0] }
+        XCTAssertEqual(tailResult.first, "ライブ変換n", "Rank-0 candidate must stay first")
+        // Both capped candidates sit below rank 0, preserving relative pre-cap score order and above lower-scoring candidate
+        XCTAssertEqual(tailResult, ["ライブ変換n", "ライブヘンカn", "らいぶへんかn", "ライブ変かn"])
+
+        // Rank-0 katakana candidate (こーひー -> コーヒー) is untouched
+        let coffeeCandidates = ["コーヒー", "珈琲", "こーひー"]
+        let coffeeScores: [Float] = [-5.0, -6.0, -1.0]
+        let coffeeOrder = ConversionService.cappedOrder(
+            candidates: coffeeCandidates,
+            adjustedScores: coffeeScores,
+            reading: "こーひー"
+        )
+        let coffeeResult = coffeeOrder.map { coffeeCandidates[$0] }
+        XCTAssertEqual(coffeeResult.first, "コーヒー", "Rank-0 katakana must remain first")
+        XCTAssertEqual(coffeeResult, ["コーヒー", "こーひー", "珈琲"])
+    }
+
+    func testRerankCapOnV3AndV2PathsForKatakanaAndHiragana() async {
+        let service = ConversionService()
+        let reading = "らいぶへんかんのどうさは"
+        let katakana = "ライブヘンカンノドウサハ"
+
+        var comp = ComposingText()
+        comp.insertAtCursorPosition(reading, inputStyle: .direct)
+
+        // Baseline (no scorer override): get converter's own rank-0 candidate
+        ConversionService.v3ScoreFunctionOverride = nil
+        ConversionService.v2ScoreFunctionOverride = nil
+        ConversionService.scorerOverride = nil
+        ConversionService.contextScorerOverride = nil
+        let baseline = await service.candidates(for: comp, generation: ConversionGeneration.shared.next()) ?? []
+        guard let rank0 = baseline.first else {
+            XCTFail("Expected non-empty baseline candidates")
+            return
+        }
+        XCTAssertNotEqual(rank0, katakana)
+        XCTAssertNotEqual(rank0, reading)
+
+        // 1a. v3 path: scorer strongly favours full katakana transform
+        ConversionService.v3ScoreFunctionOverride = { candidates, _ in
+            candidates.map { $0 == katakana ? 100.0 : -6.0 }
+        }
+        defer {
+            ConversionService.v3ScoreFunctionOverride = nil
+            ConversionService.v2ScoreFunctionOverride = nil
+        }
+        let v3Katakana = await service.candidates(for: comp, generation: ConversionGeneration.shared.next()) ?? []
+        XCTAssertEqual(v3Katakana.first, rank0, "v3: rank-0 candidate must stay first when katakana is scored highest")
+        if let kataIdx = v3Katakana.firstIndex(of: katakana) {
+            XCTAssertGreaterThan(kataIdx, 0, "v3: katakana must be demoted below rank 0")
+        }
+
+        // 1b. v3 path: scorer strongly favours hiragana reading
+        ConversionService.v3ScoreFunctionOverride = { candidates, _ in
+            candidates.map { $0 == reading ? 100.0 : -6.0 }
+        }
+        let v3Hiragana = await service.candidates(for: comp, generation: ConversionGeneration.shared.next()) ?? []
+        XCTAssertEqual(v3Hiragana.first, rank0, "v3: rank-0 candidate must stay first when hiragana reading is scored highest")
+        if let hiraIdx = v3Hiragana.firstIndex(of: reading) {
+            XCTAssertGreaterThan(hiraIdx, 0, "v3: hiragana reading must be demoted below rank 0")
+        }
+
+        // 1c. v2 fallback path: scorer strongly favours katakana, then hiragana
+        ConversionService.v3ScoreFunctionOverride = nil
+        ConversionService.v2ScoreFunctionOverride = { candidates in
+            candidates.map { $0 == katakana ? 100.0 : -6.0 }
+        }
+        let v2Katakana = await service.candidates(for: comp, generation: ConversionGeneration.shared.next()) ?? []
+        XCTAssertEqual(v2Katakana.first, rank0, "v2: rank-0 candidate must stay first when katakana is scored highest")
+        if let kataIdx = v2Katakana.firstIndex(of: katakana) {
+            XCTAssertGreaterThan(kataIdx, 0, "v2: katakana must be demoted below rank 0")
+        }
+
+        ConversionService.v2ScoreFunctionOverride = { candidates in
+            candidates.map { $0 == reading ? 100.0 : -6.0 }
+        }
+        let v2Hiragana = await service.candidates(for: comp, generation: ConversionGeneration.shared.next()) ?? []
+        XCTAssertEqual(v2Hiragana.first, rank0, "v2: rank-0 candidate must stay first when hiragana reading is scored highest")
+        if let hiraIdx = v2Hiragana.firstIndex(of: reading) {
+            XCTAssertGreaterThan(hiraIdx, 0, "v2: hiragana reading must be demoted below rank 0")
+        }
+
+        // 1d. Prefix conversion path applies the same cap (both v3 and v2)
+        ConversionService.v2ScoreFunctionOverride = nil
+        ConversionService.v3ScoreFunctionOverride = { candidates, _ in
+            candidates.map { $0 == katakana ? 100.0 : -6.0 }
+        }
+        let prefixTopV3 = await service.prefixTopCandidate(for: reading, generation: ConversionGeneration.shared.next())
+        XCTAssertEqual(prefixTopV3, rank0, "Prefix conversion (v3) must apply the same no-conversion cap")
+
+        ConversionService.v3ScoreFunctionOverride = nil
+        ConversionService.v2ScoreFunctionOverride = { candidates in
+            candidates.map { $0 == katakana ? 100.0 : -6.0 }
+        }
+        let prefixTopV2 = await service.prefixTopCandidate(for: reading, generation: ConversionGeneration.shared.next())
+        XCTAssertEqual(prefixTopV2, rank0, "Prefix conversion (v2) must apply the same no-conversion cap")
+    }
+
+    func testRank0KatakanaPreservedUnderRerank() async {
+        let service = ConversionService()
+        var comp = ComposingText()
+        comp.insertAtCursorPosition("こーひー", inputStyle: .direct)
+
+        // v3 path: コーヒー is rank 0 and must remain first
+        ConversionService.v3ScoreFunctionOverride = { candidates, _ in
+            candidates.map { $0 == "コーヒー" ? -2.0 : -5.0 }
+        }
+        defer {
+            ConversionService.v3ScoreFunctionOverride = nil
+            ConversionService.v2ScoreFunctionOverride = nil
+        }
+        let v3Result = await service.candidates(for: comp, generation: ConversionGeneration.shared.next()) ?? []
+        XCTAssertEqual(v3Result.first, "コーヒー", "v3: rank-0 katakana word こーひー -> コーヒー must stay first")
+
+        // v2 path: コーヒー is rank 0 and must remain first
+        ConversionService.v3ScoreFunctionOverride = nil
+        ConversionService.v2ScoreFunctionOverride = { candidates in
+            candidates.map { $0 == "コーヒー" ? -2.0 : -5.0 }
+        }
+        let v2Result = await service.candidates(for: comp, generation: ConversionGeneration.shared.next()) ?? []
+        XCTAssertEqual(v2Result.first, "コーヒー", "v2: rank-0 katakana word こーひー -> コーヒー must stay first")
     }
 }

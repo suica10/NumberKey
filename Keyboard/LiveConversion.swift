@@ -40,6 +40,14 @@ enum LiveConversion {
     /// ライブ変換中に自動確定して直後に挿入する全角句読点・記号。
     static let autoCommitPunctuation: Set<String> = ["、", "。", "！", "？"]
 
+    /// ライブ変換で変換結果を表示する最小かな長 (1 文字目は未変換のまま表示, バッチK2)。
+    static let minimumConversionPrefixLength = 2
+
+    /// prefix (末尾 tail より前の確定済みかな) がライブ変換開始前の長さ (2 文字未満) か。
+    static func isBelowConversionThreshold(_ split: Split) -> Bool {
+        split.prefix.count < minimumConversionPrefixLength
+    }
+
     /// ライブ表示を有効にしてよいか (全条件が揃ったときだけ true)。
     static func isActive(
         settingEnabled: Bool,
@@ -80,19 +88,20 @@ enum LiveConversion {
     }
 
     /// 変換結果からライブ表示文字列を組み立てる。
+    /// - prefix が 2 文字未満: 候補に関わらず prefix + tail を未変換のまま表示 (バッチK2)。
     /// - tail 空: pipelineTop が無ければ nil (呼び出し側は前回表示を維持、無ければかな)。
-    /// - tail 非空: prefix 空なら tail のみ; prefixTop が空/nil なら prefix かな + tail。
+    /// - tail 非空: prefixTop が空/nil なら prefix かな + tail。
     static func composeDisplay(
         split: Split,
         pipelineTop: String?,
         prefixTop: String?
     ) -> DisplayResult? {
+        if isBelowConversionThreshold(split) {
+            return DisplayResult(convertedPart: split.prefix, displayText: split.prefix + split.tail)
+        }
         if split.tail.isEmpty {
             guard let top = pipelineTop, !top.isEmpty else { return nil }
             return DisplayResult(convertedPart: top, displayText: top)
-        }
-        if split.prefix.isEmpty {
-            return DisplayResult(convertedPart: "", displayText: split.tail)
         }
         let converted = (prefixTop?.isEmpty == false) ? prefixTop! : split.prefix
         return DisplayResult(convertedPart: converted, displayText: converted + split.tail)
@@ -107,20 +116,22 @@ enum LiveConversion {
     ) -> CommitResolution {
         let split = splitTail(convertTarget)
 
+        // 1 文字目未変換 (prefix < 2 かな): 表示中のかな文字列 (末尾 n→ん) を
+        // 学習・選択履歴なしでそのまま確定する (バッチK2)。
+        if isBelowConversionThreshold(split) {
+            return CommitResolution(
+                text: split.prefix + resolveTrailingN(split.tail),
+                learnEligible: false
+            )
+        }
+
         if conversionReady {
             if split.tail.isEmpty, let top = pipelineTop, !top.isEmpty {
                 return CommitResolution(text: top, learnEligible: true)
             }
             if !split.tail.isEmpty {
                 let resolvedTail = resolveTrailingN(split.tail)
-                let base: String
-                if split.prefix.isEmpty {
-                    base = ""
-                } else if liveState.currentDisplay != nil {
-                    base = liveState.convertedPart
-                } else {
-                    base = split.prefix
-                }
+                let base = liveState.currentDisplay != nil ? liveState.convertedPart : split.prefix
                 return CommitResolution(text: base + resolvedTail, learnEligible: false)
             }
         }
@@ -169,13 +180,15 @@ struct LiveDisplayState: Equatable {
     mutating func onCompositionChanged(convertTarget: String) -> String {
         let split = LiveConversion.splitTail(convertTarget)
 
-        // 1. 全文字が未確定ローマ字 (例 "k", "ky"): 変換対象が無いので即座に tail を表示。
-        if split.prefix.isEmpty {
-            convertedPart = ""
-            lastPrefix = ""
+        // 1. prefix が 2 文字未満 (未確定ローマ字のみ、または 1 かな + 任意 tail):
+        //    1 文字目は未変換のまま即座に prefix + tail を表示する (バッチK2)。
+        if LiveConversion.isBelowConversionThreshold(split) {
+            convertedPart = split.prefix
+            lastPrefix = split.prefix
             lastTail = split.tail
-            currentDisplay = split.tail
-            return split.tail
+            let display = split.prefix + split.tail
+            currentDisplay = display
+            return display
         }
 
         // 2. 同期 tail 追記: prefix 不変かつ新 tail が旧 tail を延長している場合

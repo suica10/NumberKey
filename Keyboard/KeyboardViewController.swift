@@ -2014,7 +2014,9 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
             // 同一タスク・同一世代でプレフィックス変換を発行する。
             let split = LiveConversion.splitTail(snapshot.convertTarget)
             let liveActiveNow = self.isLiveDisplayActive
-            let needsPrefixConversion = liveActiveNow && !split.tail.isEmpty && !split.prefix.isEmpty
+            let needsPrefixConversion = liveActiveNow
+                && !split.tail.isEmpty
+                && !LiveConversion.isBelowConversionThreshold(split)
             if liveActiveNow && !needsPrefixConversion {
                 self.liveDisplayState.onConversionResult(
                     convertTarget: snapshot.convertTarget,

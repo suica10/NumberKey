@@ -48,6 +48,10 @@ actor ConversionService {
     /// 常に nil で、ContextRerankScorer.shared が使われる。v3 が使えるとき
     /// v2 (RerankScorer.shared) には触れないことの検証に使う (バッチF §16(b))。
     static var contextScorerOverride: ContextRerankScorer?
+    /// テスト用の任意スコア関数差し込み口 (本番では常に nil)。
+    /// リランク経路 (v3 / v2) に任意のスコアを注入してキャップ等の挙動を検証する。
+    static var v3ScoreFunctionOverride: ((_ candidates: [String], _ context: String) -> [Float])?
+    static var v2ScoreFunctionOverride: ((_ candidates: [String]) -> [Float])?
     private var converter: KanaKanjiConverter?
     private var learningCandidates: [String: Candidate] = [:]
     /// 最後に受け付けた変換リクエストの世代。actor は直列実行なので、古い
@@ -111,24 +115,57 @@ actor ConversionService {
         return ranked.first
     }
 
+    /// 読みそのまま、または読み全体のカタカナ変換 (末尾の ASCII 英字はそのまま) か。
+    static func isNoConversionCandidate(_ candidate: String, reading: String, katakanaReading: String) -> Bool {
+        candidate == reading || candidate == katakanaReading
+    }
+
+    /// 変換器ランク > 0 の無変換候補 (読みそのまま / 全カタカナ変換) が
+    /// リランクでランク 0 候補を上回らないよう、調整後スコアをランク 0 未満へ
+    /// キャップした最終順位を返す (バッチK2)。
+    /// ランク 0 が無変換候補自身 (例: こーひー→コーヒー) の場合はキャップしない。
+    static func cappedOrder(candidates: [String], adjustedScores: [Float], reading: String) -> [Int] {
+        guard candidates.count > 1, !reading.isEmpty else {
+            return Array(candidates.indices)
+        }
+        let katakanaReading = reading.applyingTransform(.hiraganaToKatakana, reverse: false) ?? reading
+        let rank0Score = adjustedScores[0]
+        var capped = adjustedScores
+        if rank0Score.isFinite {
+            let capLimit = rank0Score.nextDown
+            for i in 1..<candidates.count {
+                if isNoConversionCandidate(candidates[i], reading: reading, katakanaReading: katakanaReading),
+                   capped[i] >= rank0Score {
+                    capped[i] = capLimit
+                }
+            }
+        }
+        return candidates.indices.sorted { a, b in
+            if capped[a] != capped[b] { return capped[a] > capped[b] }
+            if adjustedScores[a] != adjustedScores[b] { return adjustedScores[a] > adjustedScores[b] }
+            return a < b
+        }
+    }
+
     private func rankedCandidates(for composition: ComposingText, converter: KanaKanjiConverter, context: String, recordLearning: Bool) -> [String] {
         let convStart = ProcessInfo.processInfo.systemUptime
         let visibleCandidates = fullInputCandidates(for: composition, converter: converter, recordLearning: recordLearning)
         let top = visibleCandidates.prefix(12).map { $0 }
+        let reading = composition.convertTarget
         // LM v3: 文脈条件付きスコア (候補スパンの平均 logprob) に、変換器自身の
         // 順位プライア (-0.5/位) と常用漢字調整を重ねて最終順位にする。
         // 係数はオフライン評価で検証済み (dev で決定: test top1 0.902、
-        // 素の順序 0.824 / v2 経路 0.650)。検証用差し込み口 (scorerOverride)
-        // が設定されている場合は従来経路を優先し、テストの意味を変えない。
-        if Self.scorerOverride == nil, let v3 = Self.contextScorerOverride ?? ContextRerankScorer.shared {
-            let scores = v3.score(top, context: context)
+        // 素の順序 0.824 / v2 経路 0.650)。検証用差し込み口 (scorerOverride /
+        // v2ScoreFunctionOverride) が設定されている場合は v2 経路を優先し、
+        // テストの意味を変えない。
+        if Self.scorerOverride == nil && Self.v2ScoreFunctionOverride == nil,
+           let scores: [Float] = Self.v3ScoreFunctionOverride?(top, context)
+               ?? (Self.contextScorerOverride ?? ContextRerankScorer.shared)?.score(top, context: context) {
             let joyo = JoyoKanji.shared
             let adjusted = top.indices.map { i in
                 scores[i] + (joyo?.adjustment(for: top[i]) ?? 0) - 0.5 * Float(i)
             }
-            let order = top.indices.sorted { a, b in
-                adjusted[a] != adjusted[b] ? adjusted[a] > adjusted[b] : a < b
-            }
+            let order = Self.cappedOrder(candidates: top, adjustedScores: adjusted, reading: reading)
             let reranked = order.map { top[$0] }
             Self.perfSink?("conv", (ProcessInfo.processInfo.systemUptime - convStart) * 1000)
             return reranked
@@ -136,7 +173,8 @@ actor ConversionService {
         // AI リランク: 学習済み LM で候補を並べ替える (評価で top-1 76.0%→86.5%)。
         // モデルが読み込めなければ従来の順序のまま。計測 (conv) は変換+並べ替え
         // の合計 — 利用者体感に効くのはサービス全体の時間だから。
-        guard let scorer = Self.scorerOverride ?? RerankScorer.shared else {
+        guard let scores: [Float] = Self.v2ScoreFunctionOverride?(top)
+            ?? (Self.scorerOverride ?? RerankScorer.shared)?.score(top) else {
             Self.perfSink?("conv", (ProcessInfo.processInfo.systemUptime - convStart) * 1000)
             return top
         }
@@ -149,10 +187,11 @@ actor ConversionService {
         // そのため常用外候補へのペナルティが実機で丸ごと無効化されて
         // いた (ビルド60〜63)。learningCandidates は learn() での
         // 学習確定のためにだけ使う。
-        let scores = scorer.score(top)
-        let order = joyoAdjustedOrder(
-            candidates: top, scores: scores, joyo: JoyoKanji.shared,
-            penaltyExempt: [])
+        let joyo = JoyoKanji.shared
+        let adjusted = top.indices.map { i in
+            scores[i] + (joyo?.adjustment(for: top[i], penaltyExempt: false) ?? 0)
+        }
+        let order = Self.cappedOrder(candidates: top, adjustedScores: adjusted, reading: reading)
         let reranked = order.map { top[$0] }
         Self.perfSink?("conv", (ProcessInfo.processInfo.systemUptime - convStart) * 1000)
         return reranked
