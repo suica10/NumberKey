@@ -697,4 +697,117 @@ final class LiveConversionTests: XCTestCase {
         XCTAssertNotNil(postReset)
         XCTAssertFalse(postReset!.isEmpty, "Converter must work normally after resetLearningData")
     }
+
+    // MARK: 11. Batch K4 starvation rescue, empty-composition reset re-check, and generation visibility
+
+    func testStarvationRescueForLongReadingMainAndPrefixPaths() async {
+        let service = ConversionService()
+        let reading = "らいぶへんかんべんりだよね"
+        let katakana = "ライブヘンカンベンリダヨネ"
+        var comp = ComposingText()
+        comp.insertAtCursorPosition(reading, inputStyle: .direct)
+
+        defer {
+            ConversionService.primaryCandidatesOverride = nil
+            ConversionService.v3ScoreFunctionOverride = nil
+            ConversionService.v2ScoreFunctionOverride = nil
+            ConversionService.rescueQueryCount = 0
+        }
+
+        // 1. Starved long reading (only no-conversion candidates) triggers rescue & puts converted first
+        ConversionService.rescueQueryCount = 0
+        ConversionService.primaryCandidatesOverride = { _ in [katakana, reading] }
+        ConversionService.v3ScoreFunctionOverride = { candidates, _ in
+            candidates.map { ($0 == katakana || $0 == reading) ? 100.0 : -6.0 }
+        }
+        let convResult = await service.conversion(for: comp, generation: ConversionGeneration.shared.next())
+        XCTAssertNotNil(convResult)
+        let rescuedList = convResult!.candidates
+        XCTAssertEqual(ConversionService.rescueQueryCount, 1, "Rescue query must run once when starved")
+        XCTAssertNotEqual(rescuedList.first, katakana, "Converted candidate must rank first after rescue + cap")
+        XCTAssertNotEqual(rescuedList.first, reading, "Hiragana must not rank first after rescue + cap")
+        // Rescue candidates must NOT be recorded as learning targets
+        XCTAssertFalse(convResult!.learning.contains(rescuedList.first!), "Rescued candidate must not be a learning target")
+
+        // 2. Prefix conversion path likewise rescues starved long reading
+        ConversionService.rescueQueryCount = 0
+        let rescuedPrefix = await service.prefixTopCandidate(for: reading, generation: ConversionGeneration.shared.next())
+        XCTAssertEqual(ConversionService.rescueQueryCount, 1, "Prefix path must trigger rescue when starved")
+        XCTAssertNotNil(rescuedPrefix)
+        XCTAssertNotEqual(rescuedPrefix, katakana)
+        XCTAssertNotEqual(rescuedPrefix, reading)
+
+        // 3. Rescue NOT triggered when a converted candidate already exists
+        ConversionService.rescueQueryCount = 0
+        ConversionService.primaryCandidatesOverride = { _ in ["ライブ変換便利だよね", katakana, reading] }
+        let normalResult = await service.candidates(for: comp, generation: ConversionGeneration.shared.next())
+        XCTAssertEqual(ConversionService.rescueQueryCount, 0, "Rescue must not run when converted candidate exists")
+        XCTAssertEqual(normalResult?.first, "ライブ変換便利だよね")
+
+        // 4. Rescue NOT triggered for short reading (< 8 non-ASCII chars)
+        let shortReading = "いんたーねっと" // 7 chars
+        var shortComp = ComposingText()
+        shortComp.insertAtCursorPosition(shortReading, inputStyle: .direct)
+        ConversionService.rescueQueryCount = 0
+        ConversionService.primaryCandidatesOverride = { _ in ["インターネット", shortReading] }
+        let shortResult = await service.candidates(for: shortComp, generation: ConversionGeneration.shared.next())
+        XCTAssertEqual(ConversionService.rescueQueryCount, 0, "Rescue must not run for readings < 8")
+        XCTAssertEqual(shortResult, ["インターネット", shortReading])
+
+        // 5. Merge helper returns original list unchanged when rescue also yields no converted candidate
+        let unchanged = ConversionService.mergeRescuedConvertedCandidates(
+            original: [katakana, reading],
+            rescued: [katakana, reading],
+            reading: reading
+        )
+        XCTAssertEqual(unchanged, [katakana, reading], "Original list returned unchanged if rescue finds no converted candidate")
+    }
+
+    func testResetRecheckAtEmptyCompositionAndGenerationVisibility() {
+        let suiteName = "jp.onejpkey.NumberKey.test.k4reset.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let resetStore = LearningResetStore(defaults: defaults)
+        XCTAssertEqual(resetStore.requestedGeneration, 0)
+        XCTAssertEqual(resetStore.appliedGeneration, 0)
+
+        // Request generation 1 while keyboard is open
+        _ = resetStore.requestReset()
+        XCTAssertEqual(resetStore.requestedGeneration, 1)
+        XCTAssertEqual(resetStore.appliedGeneration, 0)
+
+        var appliedCount = 0
+        func simulateEmptyCompositionCheck(compositionEmpty: Bool) {
+            guard compositionEmpty else { return }
+            resetStore.applyPendingIfNeeded {
+                appliedCount += 1
+            }
+        }
+
+        // Mid-composition: must NOT apply
+        simulateEmptyCompositionCheck(compositionEmpty: false)
+        XCTAssertEqual(appliedCount, 0)
+        XCTAssertEqual(resetStore.appliedGeneration, 0)
+
+        // Composition becomes empty (e.g. after commit / delete-to-empty / host-change): applies once
+        simulateEmptyCompositionCheck(compositionEmpty: true)
+        XCTAssertEqual(appliedCount, 1)
+        XCTAssertEqual(resetStore.requestedGeneration, 1)
+        XCTAssertEqual(resetStore.appliedGeneration, 1)
+
+        // Repeated empty-composition checks for same generation do NOT re-run
+        simulateEmptyCompositionCheck(compositionEmpty: true)
+        simulateEmptyCompositionCheck(compositionEmpty: true)
+        XCTAssertEqual(appliedCount, 1)
+
+        // Second reset request increments to 2 -> visible as requested 2 / applied 1 until next empty check
+        _ = resetStore.requestReset()
+        XCTAssertEqual(resetStore.requestedGeneration, 2)
+        XCTAssertEqual(resetStore.appliedGeneration, 1)
+        simulateEmptyCompositionCheck(compositionEmpty: true)
+        XCTAssertEqual(appliedCount, 2)
+        XCTAssertEqual(resetStore.requestedGeneration, 2)
+        XCTAssertEqual(resetStore.appliedGeneration, 2)
+    }
 }

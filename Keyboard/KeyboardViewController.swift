@@ -1976,6 +1976,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         if snapshot.isEmpty {
             candidates = []; englishExtraValues = []; packExtraValues = []; userDictExtraValues = []; predictedCandidates = []
             liveDisplayState.reset()
+            applyPendingLearningResetIfNeeded()
         } else if isLiveDisplayActive {
             liveDisplayState.onCompositionChanged(convertTarget: snapshot.convertTarget)
         }
@@ -2900,6 +2901,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         // applyPendingInput / syncHostChange) が先に取り出して処理済み。
         conversionReady = false; pendingInput.discard(); endConversionWait()
         if isViewLoaded { renderState(updateMarked: false) }
+        applyPendingLearningResetIfNeeded()
     }
     private func backspace() {
         keyInputSerial += 1

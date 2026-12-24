@@ -52,6 +52,9 @@ actor ConversionService {
     /// リランク経路 (v3 / v2) に任意のスコアを注入してキャップ等の挙動を検証する。
     static var v3ScoreFunctionOverride: ((_ candidates: [String], _ context: String) -> [Float])?
     static var v2ScoreFunctionOverride: ((_ candidates: [String]) -> [Float])?
+    /// テスト用の初回候補差し込み口と救済クエリ実行回数カウンタ (本番では常に nil / 0, バッチK4)。
+    static var primaryCandidatesOverride: ((_ reading: String) -> [String]?)?
+    static var rescueQueryCount = 0
     private var converter: KanaKanjiConverter?
     private var learningCandidates: [String: Candidate] = [:]
     /// 最後に受け付けた変換リクエストの世代。actor は直列実行なので、古い
@@ -201,11 +204,77 @@ actor ConversionService {
         }
     }
 
+    /// 候補列に無変換以外の変換済み候補が 1 件も無いか (バッチK4)。
+    static func isStarvedOfConvertedCandidates(_ candidates: [String], reading: String) -> Bool {
+        guard !reading.isEmpty else { return false }
+        let katakanaReading = reading.applyingTransform(.hiraganaToKatakana, reverse: false) ?? reading
+        return !candidates.contains { !isNoConversionCandidate($0, reading: reading, katakanaReading: katakanaReading) }
+    }
+
+    /// 飢餓救済 (バッチK4): 長い読み (非 ASCII >= 8) で変換済み候補が 0 件のときに、
+    /// 救済クエリの変換済み候補だけを重複なしで元の候補列へ統合する。
+    static func mergeRescuedConvertedCandidates(
+        original: [String],
+        rescued: [String],
+        reading: String,
+        limit: Int = 12
+    ) -> [String] {
+        guard readingKanaLength(reading) >= longReadingCapThreshold,
+              isStarvedOfConvertedCandidates(original, reading: reading) else {
+            return original
+        }
+        let katakanaReading = reading.applyingTransform(.hiraganaToKatakana, reverse: false) ?? reading
+        let convertedRescued = rescued.filter {
+            !isNoConversionCandidate($0, reading: reading, katakanaReading: katakanaReading)
+        }
+        guard !convertedRescued.isEmpty else {
+            return original
+        }
+        var seen = Set<String>()
+        var merged: [String] = []
+        for item in original where seen.insert(item).inserted {
+            merged.append(item)
+        }
+        for item in convertedRescued where seen.insert(item).inserted {
+            merged.append(item)
+        }
+        return Array(merged.prefix(limit))
+    }
+
     private func rankedCandidates(for composition: ComposingText, converter: KanaKanjiConverter, context: String, recordLearning: Bool) -> [String] {
         let convStart = ProcessInfo.processInfo.systemUptime
-        let visibleCandidates = fullInputCandidates(for: composition, converter: converter, recordLearning: recordLearning)
-        let top = visibleCandidates.prefix(12).map { $0 }
         let reading = composition.convertTarget
+        let visibleCandidates: [String]
+        if let overridden = Self.primaryCandidatesOverride?(reading) {
+            visibleCandidates = overridden
+        } else {
+            visibleCandidates = fullInputCandidates(for: composition, converter: converter, recordLearning: recordLearning)
+        }
+        var top = visibleCandidates.prefix(12).map { $0 }
+        // 飢餓救済 (バッチK4): 長い読み (>= 8) で変換済み候補が 0 件なら、学習無効 + N_best=10 で
+        // 再問い合わせし、得られた変換済み候補だけをリランク・キャップ前に統合する (学習対象には記録しない)。
+        var didRescue = false
+        if Self.readingKanaLength(reading) >= Self.longReadingCapThreshold,
+           Self.isStarvedOfConvertedCandidates(top, reading: reading) {
+            Self.rescueQueryCount += 1
+            let rescued = fullInputCandidates(
+                for: composition,
+                converter: converter,
+                recordLearning: false,
+                nBest: 10,
+                useLearning: false
+            )
+            let merged = Self.mergeRescuedConvertedCandidates(
+                original: top,
+                rescued: rescued,
+                reading: reading,
+                limit: 12
+            )
+            if merged != top {
+                top = merged
+                didRescue = true
+            }
+        }
         // LM v3: 文脈条件付きスコア (候補スパンの平均 logprob) に、変換器自身の
         // 順位プライア (-0.5/位) と常用漢字調整を重ねて最終順位にする。
         // 係数はオフライン評価で検証済み (dev で決定: test top1 0.902、
@@ -229,8 +298,19 @@ actor ConversionService {
         // の合計 — 利用者体感に効くのはサービス全体の時間だから。
         guard let scores: [Float] = Self.v2ScoreFunctionOverride?(top)
             ?? (Self.scorerOverride ?? RerankScorer.shared)?.score(top) else {
+            let fallback: [String]
+            if didRescue {
+                let order = Self.cappedOrder(
+                    candidates: top,
+                    adjustedScores: top.indices.map { -Float($0) },
+                    reading: reading
+                )
+                fallback = order.map { top[$0] }
+            } else {
+                fallback = top
+            }
             Self.perfSink?("conv", (ProcessInfo.processInfo.systemUptime - convStart) * 1000)
-            return top
+            return fallback
         }
         // 常用漢字ボーナス: LM スコアに字種の調整を加えて最終順位にする
         // (JoyoKanji 参照)。ペナルティ免除は渡さない。以前は
@@ -253,14 +333,20 @@ actor ConversionService {
 
     /// 変換器に問い合わせ、入力全体に対応する候補だけを返す (部分確定で
     /// 後続を捨てる候補は出さない)。
-    private func fullInputCandidates(for composition: ComposingText, converter: KanaKanjiConverter, recordLearning: Bool) -> [String] {
+    private func fullInputCandidates(
+        for composition: ComposingText,
+        converter: KanaKanjiConverter,
+        recordLearning: Bool,
+        nBest: Int = 4,
+        useLearning: Bool = true
+    ) -> [String] {
         let results = converter.requestCandidates(composition, options: .init(
-            N_best: 4,
+            N_best: nBest,
             requireJapanesePrediction: .disabled,
             requireEnglishPrediction: .disabled,
             keyboardLanguage: .ja_JP,
             englishCandidateInRoman2KanaInput: false,
-            learningType: .inputAndOutput,
+            learningType: useLearning ? .inputAndOutput : .nothing,
             memoryDirectoryURL: memoryDirectoryURL,
             sharedContainerURL: memoryDirectoryURL,
             textReplacer: .empty,
