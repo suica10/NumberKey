@@ -145,9 +145,11 @@ enum LiveConversion {
         return CommitResolution(text: resolveTrailingN(convertTarget), learnEligible: false)
     }
 
-    /// 句読点自動確定の対象か (ライブ表示中かつ 、。！？ のときだけ true)。
+    /// 句読点自動確定は行わず、ライブ変換 OFF と同一の組成挿入経路を使う。
+    /// (ライブ変換 ON だけ commitCurrent() + hostInsert() を同期連続実行すると、
+    /// OFF と挙動が乖離するうえ iOS UITextDocumentProxy 上で句読点が組成先頭に回る。)
     static func shouldAutoCommitPunctuation(_ text: String, liveActive: Bool) -> Bool {
-        liveActive && autoCommitPunctuation.contains(text)
+        false
     }
 
     /// 末尾の単独 'n' を「ん」へ解決する (commitRaw と同一規則)。

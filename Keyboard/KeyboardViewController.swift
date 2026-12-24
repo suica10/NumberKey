@@ -1848,14 +1848,9 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
                 showEnglishWordCandidates()
             } else {
                 let inputText = isRomanInput ? text.lowercased() : japaneseFullWidth(text)
-                if !isRomanInput && LiveConversion.shouldAutoCommitPunctuation(inputText, liveActive: isLiveDisplayActive) {
-                    commitCurrent()
-                    hostInsert(inputText)
-                } else {
-                    composition.insertAtCursorPosition(inputText, inputStyle: isRomanInput ? .roman2kana : .direct)
-                    selected = nil
-                    scheduleConversion()
-                }
+                composition.insertAtCursorPosition(inputText, inputStyle: isRomanInput ? .roman2kana : .direct)
+                selected = nil
+                scheduleConversion()
             }
         } else {
             commitCurrent()
@@ -1924,11 +1919,6 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         bracketCandidates = []
         guard isJapanese else { insert(text); return }
         if composition.isEmpty && (text == "、" || text == "。") { insert(text); return }
-        if !composition.isEmpty && LiveConversion.shouldAutoCommitPunctuation(text, liveActive: isLiveDisplayActive) {
-            commitCurrent()
-            hostInsert(text)
-            return
-        }
         if composition.input.count >= 96 { commitRaw() }
         composition.insertAtCursorPosition(text, inputStyle: .direct)
         selected = nil

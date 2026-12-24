@@ -248,16 +248,80 @@ final class LiveConversionTests: XCTestCase {
         )
     }
 
-    // MARK: 5. Punctuation auto-commit decision
+    // MARK: 5. Punctuation handling matches live-OFF (no divergent auto-commit)
 
-    func testPunctuationAutoCommit() {
-        for punct in ["、", "。", "！", "？"] {
-            XCTAssertTrue(LiveConversion.shouldAutoCommitPunctuation(punct, liveActive: true), "Expected auto-commit for \(punct)")
-            XCTAssertFalse(LiveConversion.shouldAutoCommitPunctuation(punct, liveActive: false), "Must not auto-commit when live OFF for \(punct)")
+    func testPunctuationMatchesLiveOffBehaviour() async {
+        // Live ON must NOT take a divergent auto-commit path on 、。！？ (matches live OFF).
+        for punct in ["、", "。", "！", "？", "（", "）", "「", "」", "・", "ー", "＠", "1", "a", ",", ".", "!", "?"] {
+            XCTAssertFalse(
+                LiveConversion.shouldAutoCommitPunctuation(punct, liveActive: true),
+                "Live ON must match live OFF (no auto-commit) for \(punct)"
+            )
+            XCTAssertFalse(
+                LiveConversion.shouldAutoCommitPunctuation(punct, liveActive: false),
+                "Live OFF must not auto-commit for \(punct)"
+            )
         }
-        // Other symbols/brackets must NOT auto-commit
-        for other in ["（", "）", "「", "」", "・", "ー", "＠", "1", "a", ",", ".", "!", "?"] {
-            XCTAssertFalse(LiveConversion.shouldAutoCommitPunctuation(other, liveActive: true), "Must not auto-commit for \(other)")
+
+        // Device sequence: romaji composition + live conversion + 、 and 。
+        // Punctuation must stay at the END of the composition/live display, never at the head.
+        for punct in ["、", "。"] {
+            let service = ConversionService()
+            var composition = ComposingText()
+            var liveState = LiveDisplayState()
+            var lastCandidates: [String] = []
+
+            for ch in "raibunyuuryokuhenkanttebenri" {
+                composition.insertAtCursorPosition(String(ch), inputStyle: .roman2kana)
+                _ = liveState.onCompositionChanged(convertTarget: composition.convertTarget)
+                let gen = ConversionGeneration.shared.next()
+                let res = await service.conversion(for: composition, generation: gen, context: "")
+                lastCandidates = res?.candidates ?? []
+                let split = LiveConversion.splitTail(composition.convertTarget)
+                if !split.tail.isEmpty && !LiveConversion.isBelowConversionThreshold(split) {
+                    let prefixTop = await service.prefixTopCandidate(for: split.prefix, generation: gen, context: "")
+                    _ = liveState.onConversionResult(
+                        convertTarget: composition.convertTarget,
+                        pipelineTop: lastCandidates.first,
+                        prefixTop: prefixTop
+                    )
+                } else {
+                    _ = liveState.onConversionResult(
+                        convertTarget: composition.convertTarget,
+                        pipelineTop: lastCandidates.first,
+                        prefixTop: nil
+                    )
+                }
+            }
+
+            // Type punctuation via the same .direct insertion path as live OFF
+            composition.insertAtCursorPosition(punct, inputStyle: .direct)
+            _ = liveState.onCompositionChanged(convertTarget: composition.convertTarget)
+            let gen = ConversionGeneration.shared.next()
+            let afterPunct = await service.conversion(for: composition, generation: gen, context: "")
+            let punctCandidates = afterPunct?.candidates ?? []
+            let displayAfterPunct = liveState.onConversionResult(
+                convertTarget: composition.convertTarget,
+                pipelineTop: punctCandidates.first,
+                prefixTop: nil
+            )
+
+            // Composition remains active, caret is at end, and punctuation is at the END (never at head)
+            XCTAssertFalse(composition.isEmpty, "Composition must remain open just like live OFF")
+            XCTAssertEqual(composition.convertTargetCursorPosition, composition.convertTarget.count)
+            XCTAssertTrue(composition.convertTarget.hasSuffix(punct), "Composition reading must end with \(punct)")
+            XCTAssertFalse(displayAfterPunct.hasPrefix(punct), "Live display must NOT have \(punct) at head; got \(displayAfterPunct)")
+            XCTAssertTrue(displayAfterPunct.hasSuffix(punct), "Live display must end with \(punct); got \(displayAfterPunct)")
+
+            // Enter commits the full live display including trailing punctuation
+            let committed = LiveConversion.resolveCommit(
+                convertTarget: composition.convertTarget,
+                conversionReady: true,
+                pipelineTop: punctCandidates.first,
+                liveState: liveState
+            )
+            XCTAssertTrue(committed.text.hasSuffix(punct), "Committed text must end with \(punct); got \(committed.text)")
+            XCTAssertFalse(committed.text.hasPrefix(punct), "Committed text must NOT start with \(punct); got \(committed.text)")
         }
     }
 
