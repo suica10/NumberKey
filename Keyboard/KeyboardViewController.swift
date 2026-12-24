@@ -246,6 +246,8 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     private let capturePanel = UIView()
     private let captureTitle = UILabel()
     private let captureDisplay = UILabel()
+    private let captureVariableScroll = UIScrollView()
+    private let captureVariableStack = UIStackView()
     private let captureButtonRow = UIStackView()
     private let phrasePanel = UIView()
     private let phraseTitle = UILabel()
@@ -539,6 +541,32 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         captureDisplay.numberOfLines = 0
         captureDisplay.lineBreakMode = .byWordWrapping
         capturePanel.addSubview(captureDisplay)
+        // 定型文編集時の日時変数挿入チップ (バッチL)
+        captureVariableScroll.showsHorizontalScrollIndicator = false
+        captureVariableStack.axis = .horizontal
+        captureVariableStack.spacing = 6
+        captureVariableStack.alignment = .center
+        captureVariableStack.translatesAutoresizingMaskIntoConstraints = false
+        captureVariableScroll.addSubview(captureVariableStack)
+        NSLayoutConstraint.activate([
+            captureVariableStack.leadingAnchor.constraint(equalTo: captureVariableScroll.contentLayoutGuide.leadingAnchor),
+            captureVariableStack.trailingAnchor.constraint(equalTo: captureVariableScroll.contentLayoutGuide.trailingAnchor),
+            captureVariableStack.topAnchor.constraint(equalTo: captureVariableScroll.contentLayoutGuide.topAnchor),
+            captureVariableStack.bottomAnchor.constraint(equalTo: captureVariableScroll.contentLayoutGuide.bottomAnchor),
+            captureVariableStack.heightAnchor.constraint(equalTo: captureVariableScroll.frameLayoutGuide.heightAnchor),
+        ])
+        for token in PhraseVariables.placeholders {
+            let chip = UIButton(type: .system)
+            chip.setTitle(token, for: .normal)
+            chip.titleLabel?.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
+            chip.contentEdgeInsets = UIEdgeInsets(top: 4, left: 8, bottom: 4, right: 8)
+            chip.layer.cornerRadius = 6
+            chip.layer.borderWidth = 0.5
+            chip.layer.borderColor = UIColor.separator.cgColor
+            chip.addAction(UIAction { [weak self] _ in self?.insertCaptureVariable(token) }, for: .touchUpInside)
+            captureVariableStack.addArrangedSubview(chip)
+        }
+        capturePanel.addSubview(captureVariableScroll)
         captureButtonRow.axis = .horizontal
         captureButtonRow.spacing = 8
         captureButtonRow.alignment = .center
@@ -872,7 +900,17 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
             let panelHeight = capturePanel.bounds.height
             captureTitle.frame = CGRect(x: 12, y: 8, width: max(0, panelWidth - 24), height: 18)
             captureButtonRow.frame = CGRect(x: 12, y: max(30, panelHeight - 50), width: max(0, panelWidth - 24), height: 42)
-            captureDisplay.frame = CGRect(x: 12, y: 30, width: max(0, panelWidth - 24), height: max(0, panelHeight - 30 - 56))
+            let isPhraseCapture: Bool
+            if case .phrase = capturePurpose { isPhraseCapture = true } else { isPhraseCapture = false }
+            captureVariableScroll.isHidden = !isPhraseCapture
+            if isPhraseCapture {
+                let varHeight: CGFloat = 28
+                let varY = max(30, panelHeight - 50 - varHeight - 4)
+                captureVariableScroll.frame = CGRect(x: 12, y: varY, width: max(0, panelWidth - 24), height: varHeight)
+                captureDisplay.frame = CGRect(x: 12, y: 30, width: max(0, panelWidth - 24), height: max(0, varY - 30 - 4))
+            } else {
+                captureDisplay.frame = CGRect(x: 12, y: 30, width: max(0, panelWidth - 24), height: max(0, panelHeight - 30 - 56))
+            }
         }
         phrasePanel.isHidden = !isPicking
         if isPicking && !isCapturing {
@@ -1419,7 +1457,9 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
             phraseStack.addArrangedSubview(panelNoteView("タップで編集できます"))
         }
         for (index, phrase) in phrases.enumerated() {
-            let row = PhraseRowView(phrase: phrase, cardColor: currentPalette.panelCardBackground.uiColor,
+            // 通常表示時はプレースホルダを今日の日時で展開プレビューし、編集・並び替え時は元の変数を表示する (バッチL)。
+            let previewText = pickerReorderMode ? phrase : PhraseVariables.expand(phrase)
+            let row = PhraseRowView(phrase: previewText, cardColor: currentPalette.panelCardBackground.uiColor,
                                     textColor: currentPalette.panelText.uiColor,
                                     reorderMode: pickerReorderMode,
                                     isFirst: index == 0, isLast: index == phrases.count - 1)
@@ -1706,10 +1746,15 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         alert.addAction(UIAlertAction(title: "OK", style: .default))
         present(alert, animated: true)
     }
+    private func insertCaptureVariable(_ token: String) {
+        guard isCapturing, case .phrase = capturePurpose else { return }
+        commitCurrent()
+        hostInsert(token)
+    }
     private func insertPhrase(_ phrase: String) {
         syncHostChange(); commitCurrent()
         if !bracketCandidates.isEmpty { bracketCandidates = []; renderState(updateMarked: false) }
-        hostInsert(phrase)
+        hostInsert(PhraseVariables.expand(phrase))
     }
 
     private func setLanguage(_ japanese: Bool) {

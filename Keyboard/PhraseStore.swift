@@ -100,6 +100,57 @@ struct TextBuffer: Equatable {
     func finalText() -> String { displayText }
 }
 
+// MARK: - PhraseVariables (バッチL: 定型文の日時変数展開)
+
+enum PhraseVariables {
+    /// 定型文編集パネルの挿入チップに表示する変数一覧。
+    static let placeholders: [String] = [
+        "{yyyy/mm/dd}",
+        "{yyyy-mm-dd}",
+        "{yyyy年m月d日}",
+        "{mm/dd}",
+        "{HH:mm}",
+    ]
+
+    /// 挿入時・プレビュー時に日時プレースホルダを端末のローカル日時で展開する。
+    /// 未知の `{...}` はそのまま残し、プレースホルダを含まない文字列は無変更で返す。
+    static func expand(
+        _ text: String,
+        date: Date = Date(),
+        calendar: Calendar = .autoupdatingCurrent,
+        timeZone: TimeZone = .autoupdatingCurrent
+    ) -> String {
+        guard text.contains("{") else { return text }
+        var cal = calendar
+        cal.timeZone = timeZone
+        let comps = cal.dateComponents([.year, .month, .day, .hour, .minute], from: date)
+        let y = comps.year ?? 0
+        let m = comps.month ?? 0
+        let d = comps.day ?? 0
+        let h = comps.hour ?? 0
+        let min = comps.minute ?? 0
+
+        let y4 = String(format: "%04d", y)
+        let m2 = String(format: "%02d", m)
+        let d2 = String(format: "%02d", d)
+        let h2 = String(format: "%02d", h)
+        let min2 = String(format: "%02d", min)
+
+        let replacements: [(String, String)] = [
+            ("{yyyy/mm/dd}", "\(y4)/\(m2)/\(d2)"),
+            ("{yyyy-mm-dd}", "\(y4)-\(m2)-\(d2)"),
+            ("{yyyy年m月d日}", "\(y4)年\(m)月\(d)日"),
+            ("{mm/dd}", "\(m2)/\(d2)"),
+            ("{HH:mm}", "\(h2):\(min2)"),
+        ]
+        var result = text
+        for (token, value) in replacements where result.contains(token) {
+            result = result.replacingOccurrences(of: token, with: value)
+        }
+        return result
+    }
+}
+
 // MARK: - PhraseStore
 
 final class PhraseStore {
@@ -107,8 +158,9 @@ final class PhraseStore {
     private static let legacyImportedKey = "phrases.v2.legacyImported"
     /// 空のまま保存された定型文を一度だけサンプルで立て直した記録。
     private static let emptyReseedKey = "phrases.v2.emptyReseeded"
-    /// 初回起動時のサンプル（旧実装のデフォルトと同じ）。
+    /// 初回起動時のサンプル（バッチL: 先頭に日時変数 `{yyyy/mm/dd}` を同梱）。
     static let seedPhrases = [
+        "{yyyy/mm/dd}",
         "よろしくお願いします。",
         "ありがとうございます。",
         "お世話になっております。",

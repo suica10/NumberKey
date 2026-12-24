@@ -207,4 +207,60 @@ final class PhraseStoreTests: XCTestCase {
         XCTAssertEqual(buffer.displayText, "にほんご、とうき")
         XCTAssertFalse(buffer.isEmpty)
     }
+
+    // MARK: - Batch L: Date/Time Variables in Phrases
+
+    func testPhraseVariablesExpandAllPlaceholders() {
+        var cal = Calendar(identifier: .gregorian)
+        let tz = TimeZone(secondsFromGMT: 9 * 3600)! // JST
+        cal.timeZone = tz
+
+        // Single-digit month/day/hour/minute to verify zero-padding vs unpadded
+        let date1 = cal.date(from: DateComponents(year: 2026, month: 1, day: 5, hour: 9, minute: 7))!
+        XCTAssertEqual(PhraseVariables.expand("{yyyy/mm/dd}", date: date1, calendar: cal, timeZone: tz), "2026/01/05")
+        XCTAssertEqual(PhraseVariables.expand("{yyyy-mm-dd}", date: date1, calendar: cal, timeZone: tz), "2026-01-05")
+        XCTAssertEqual(PhraseVariables.expand("{yyyy年m月d日}", date: date1, calendar: cal, timeZone: tz), "2026年1月5日")
+        XCTAssertEqual(PhraseVariables.expand("{mm/dd}", date: date1, calendar: cal, timeZone: tz), "01/05")
+        XCTAssertEqual(PhraseVariables.expand("{HH:mm}", date: date1, calendar: cal, timeZone: tz), "09:07")
+
+        // Double-digit 24-hour date/time
+        let date2 = cal.date(from: DateComponents(year: 2026, month: 12, day: 24, hour: 13, minute: 15))!
+        XCTAssertEqual(PhraseVariables.expand("{yyyy/mm/dd}", date: date2, calendar: cal, timeZone: tz), "2026/12/24")
+        XCTAssertEqual(PhraseVariables.expand("{yyyy-mm-dd}", date: date2, calendar: cal, timeZone: tz), "2026-12-24")
+        XCTAssertEqual(PhraseVariables.expand("{yyyy年m月d日}", date: date2, calendar: cal, timeZone: tz), "2026年12月24日")
+        XCTAssertEqual(PhraseVariables.expand("{mm/dd}", date: date2, calendar: cal, timeZone: tz), "12/24")
+        XCTAssertEqual(PhraseVariables.expand("{HH:mm}", date: date2, calendar: cal, timeZone: tz), "13:15")
+    }
+
+    func testPhraseVariablesMultipleRepeatedUnknownAndVerbatim() {
+        var cal = Calendar(identifier: .gregorian)
+        let tz = TimeZone(secondsFromGMT: 9 * 3600)!
+        cal.timeZone = tz
+        let date = cal.date(from: DateComponents(year: 2026, month: 12, day: 24, hour: 13, minute: 15))!
+
+        // Multiple & repeated placeholders
+        let multi = "日報 {yyyy/mm/dd} ({mm/dd} {HH:mm}〜{HH:mm})"
+        XCTAssertEqual(
+            PhraseVariables.expand(multi, date: date, calendar: cal, timeZone: tz),
+            "日報 2026/12/24 (12/24 13:15〜13:15)"
+        )
+
+        // Unknown braces stay verbatim
+        let unknown = "{unknown} {YYYY} {} {yyyy/mm/dd}"
+        XCTAssertEqual(
+            PhraseVariables.expand(unknown, date: date, calendar: cal, timeZone: tz),
+            "{unknown} {YYYY} {} 2026/12/24"
+        )
+
+        // Phrase without placeholders is byte-identical
+        let plain = "よろしくお願いします。\n確認しました。"
+        XCTAssertEqual(PhraseVariables.expand(plain, date: date, calendar: cal, timeZone: tz), plain)
+
+        // Stored phrase retains placeholder verbatim after expansion
+        let store = PhraseStore(defaults: defaults)
+        XCTAssertTrue(store.phrases.contains("{yyyy/mm/dd}"), "Default seed must include {yyyy/mm/dd}")
+        let expanded = PhraseVariables.expand(store.phrases[0], date: date, calendar: cal, timeZone: tz)
+        XCTAssertEqual(expanded, "2026/12/24")
+        XCTAssertEqual(store.phrases[0], "{yyyy/mm/dd}", "Stored phrase must retain placeholder verbatim")
+    }
 }
