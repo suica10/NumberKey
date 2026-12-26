@@ -56,6 +56,17 @@ enum DictionaryPackID: String, CaseIterable {
         }
     }
 
+    /// 話し言葉モード (バッチN) で優先度を上げる話し言葉・エンタメ系パックか。
+    /// 工業・会社名などのフォーマル寄りパックは対象外。
+    var isColloquialPack: Bool {
+        switch self {
+        case .sns, .oshikatsuCommon, .oshikatsuMale, .oshikatsuFemale, .anime, .socialGame:
+            return true
+        case .industrial, .company:
+            return false
+        }
+    }
+
     /// 初期状態で有効なのは、本人の日常用途である工業と、全員が日常的に使う SNS。
     var defaultEnabled: Bool { self == .industrial || self == .sns }
 
@@ -408,18 +419,70 @@ final class DictionaryPackLibrary: @unchecked Sendable {
     /// 1回だけで、完全一致 (appended) の収集結果は predicted の除外にも
     /// そのまま使う (再収集しない)。結果は個別の pinnedSurfaces /
     /// appendedSurfaces / predictedSurfaces を順に呼んだ場合と同一。
-    func extras(forKana kana: String, store: DictionaryPackStore) -> Extras {
+    func extras(forKana kana: String, store: DictionaryPackStore, mode: ConversionMode = .standard) -> Extras {
         guard !kana.isEmpty else { return Extras() }
-        return extras(forKana: kana, enabled: store.enabledPacks())
+        return extras(forKana: kana, enabled: store.enabledPacks(), mode: mode)
     }
 
-    func extras(forKana kana: String, enabled: Set<DictionaryPackID>) -> Extras {
+    func extras(forKana kana: String, enabled: Set<DictionaryPackID>, mode: ConversionMode = .standard) -> Extras {
         guard !kana.isEmpty else { return Extras() }
-        let appended = appendedSurfaces(forKana: kana, enabled: enabled)
-        return Extras(
-            pinned: pinnedSurfaces(forKana: kana, enabled: enabled),
-            appended: appended,
-            predicted: predictedSurfaces(forKana: kana, enabled: enabled, exact: appended))
+        let params = ConversionModeParameters.forMode(mode)
+        if !params.prioritizeColloquialPacks {
+            let appended = appendedSurfaces(forKana: kana, enabled: enabled)
+            return Extras(
+                pinned: pinnedSurfaces(forKana: kana, enabled: enabled),
+                appended: appended,
+                predicted: predictedSurfaces(forKana: kana, enabled: enabled, exact: appended))
+        }
+        // 話し言葉モード (バッチN): SNS を最先頭に保ちつつ、有効な話し言葉系パックの
+        // 完全一致候補も先頭固定帯へ昇格する。また SNS の前方一致候補も予測帯の先頭に
+        // 含める。OFF のパックは読み込まない (現行仕様維持)。
+        var pinned = pinnedSurfaces(forKana: kana, enabled: enabled)
+        var appended: [String] = []
+        for id in DictionaryPackID.allCases where id != .sns && enabled.contains(id) {
+            guard let pack = availableData(for: id) else { continue }
+            for surface in pack.surfaces(forKana: kana) {
+                if id.isColloquialPack {
+                    if !pinned.contains(surface) { pinned.append(surface) }
+                } else {
+                    if !pinned.contains(surface) && !appended.contains(surface) { appended.append(surface) }
+                }
+            }
+        }
+        var predicted: [String] = []
+        if kana.count >= 3 {
+            let exact = Set(pinned + appended)
+            if enabled.contains(.sns), let snsPack = availableData(for: .sns) {
+                for surface in snsPack.prefixSurfaces(forPrefix: kana, limit: 10)
+                where !exact.contains(surface) && !predicted.contains(surface) {
+                    predicted.append(surface)
+                    if predicted.count >= 10 { break }
+                }
+            }
+            if predicted.count < 10 {
+                for surface in predictedSurfaces(forKana: kana, enabled: enabled, exact: Array(exact))
+                where !predicted.contains(surface) {
+                    predicted.append(surface)
+                    if predicted.count >= 10 { break }
+                }
+            }
+        }
+        return Extras(pinned: pinned, appended: appended, predicted: predicted)
+    }
+
+    /// 話し言葉モードのリランクブースト対象 (バッチN)。
+    /// 有効な話し言葉系パック (SNS 含む) から、該当読みの完全一致表記を集める。
+    /// OFF のパックには触れない。
+    func colloquialBoostSurfaces(forKana kana: String, enabled: Set<DictionaryPackID>) -> Set<String> {
+        guard !kana.isEmpty else { return [] }
+        var result = Set<String>()
+        for id in DictionaryPackID.allCases where id.isColloquialPack && enabled.contains(id) {
+            guard let pack = availableData(for: id) else { continue }
+            for surface in pack.surfaces(forKana: kana) {
+                result.insert(surface)
+            }
+        }
+        return result
     }
 
     /// SNS パックの表記だけを集める (候補列の先頭固定用)。

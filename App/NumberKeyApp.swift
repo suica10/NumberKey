@@ -73,6 +73,11 @@ struct SettingsView: View {
                         Text("ライブ変換はフルアンロック機能です。")
                             .font(.footnote).foregroundStyle(.secondary)
                     }
+                    Picker("変換モード", selection: $layout.conversionMode) {
+                        ForEach(ConversionMode.allCases, id: \.self) { mode in
+                            Text(mode.displayName).tag(mode)
+                        }
+                    }
                     Picker("配色", selection: $layout.theme) {
                         Text("自動").tag(0); Text("ライト").tag(1); Text("ダーク").tag(2)
                     }
@@ -271,12 +276,22 @@ struct SettingsView: View {
                 SetupGuideView()
             }
             .onAppear {
+                let latestMode = KeyboardSettings().snapshot.conversionMode
+                if layout.conversionMode != latestMode { layout.conversionMode = latestMode }
                 userDictCount = UserDictionaryStore().entries.count
                 keyboardActivated = KeyboardSettings.lastActivatedAt != nil
                 if backgroundPreviewImage == nil, let name = layout.customAppearance.backgroundImageFileName {
                     backgroundPreviewImage = KeyboardBackgroundImageStore.loadImage(fileName: name)
                 }
                 if !setupGuideSeen { showSetupGuide = true }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
+                let latestMode = KeyboardSettings().snapshot.conversionMode
+                if layout.conversionMode != latestMode { layout.conversionMode = latestMode }
+            }
+            .onChange(of: sample) { _, _ in
+                let latestMode = KeyboardSettings().snapshot.conversionMode
+                if layout.conversionMode != latestMode { layout.conversionMode = latestMode }
             }
         }
     }

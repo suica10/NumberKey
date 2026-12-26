@@ -179,6 +179,12 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     /// 出し入れでレイアウトは動かない。
     private let userDictButton = UIButton(type: .custom)
     private var userDictPaletteApplied: KeyboardPalette?
+    /// ペーストボタンの直下 (予測帯の右端) に常時表示する変換モード切替ラベル (バッチN)。
+    /// 全体のレイアウト高さは変えず、タップで「標準」⇔「話し言葉」を切り替える。
+    private let conversionModeButton = UIButton(type: .custom)
+    private var conversionModePaletteApplied: KeyboardPalette?
+    private let conversionModeButtonWidth: CGFloat = 56
+    private var conversionMode: ConversionMode = .standard
     /// 着せ替えの実効パレット（rebuildCanvas のたびに設定から解決する）。
     /// OFF では現行色と一致する standard になる。
     private var currentPalette = KeyboardPalette.standard(dark: true)
@@ -410,6 +416,15 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         userDictButton.accessibilityLabel = "選択したテキストを辞書に登録"
         userDictButton.addTarget(self, action: #selector(userDictButtonTapped), for: .touchUpInside)
         candidateStrip.addSubview(userDictButton)
+        // 変換モード切替ラベル (バッチN): ペーストボタン直下 (予測帯右端) に常時表示。
+        // ライブ変換 OFF 時も表示し、購入状態によるゲートはかけない。
+        conversionModeButton.titleLabel?.font = .systemFont(ofSize: 11, weight: .medium)
+        conversionModeButton.titleLabel?.lineBreakMode = .byClipping
+        conversionModeButton.layer.cornerRadius = 5
+        conversionModeButton.clipsToBounds = true
+        conversionModeButton.accessibilityIdentifier = "conversionModeButton"
+        conversionModeButton.addTarget(self, action: #selector(conversionModeButtonTapped), for: .touchUpInside)
+        predictionStrip.addSubview(conversionModeButton)
         // build 56/58: 高さ交渉用の Auto Layout 足場（不可視の sizer）は
         // 候補帯の中ではなくルート直下に置く（candidateSizer のコメント
         // 参照）。帯の高さに連動させるため height は candidateStrip の
@@ -996,6 +1011,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         // ペーストボタンは候補帯の子。帯のフレームが決まった後に
         // 表示可否と右端配置を合わせる（build 95）。
         updatePasteButton()
+        updateConversionModeButton()
         let canvasFrame = CGRect(x: 0, y: stripTop + candidateHeight, width: width, height: keysHeight)
         canvas.frame = canvasFrame
         flickCanvas.frame = canvasFrame
@@ -1065,6 +1081,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     private func rebuildCanvas() {
         let snapshot = settings.snapshot
         liveConversionEnabled = snapshot.liveConversion
+        conversionMode = snapshot.conversionMode
         overrideUserInterfaceStyle = snapshot.theme == 1 ? .light : snapshot.theme == 2 ? .dark : .unspecified
         refreshAppearance()
         canvas.isHidden = flickActive
@@ -1233,6 +1250,44 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         guard !pasteButton.isHidden, candidateStrip.bounds.width > 0 else { return }
         pasteButton.frame = CGRect(x: candidateStrip.bounds.width - 46, y: 0,
                                    width: 44, height: candidateStripHeight)
+    }
+
+    /// 変換モード切替ボタンの見た目と配置を更新する (バッチN)。
+    /// 予測帯の右端 (ペーストボタンの真下) に収め、全体高さは変えない。
+    private func updateConversionModeButton() {
+        let show = isJapanese && !isPicking && !isClipboardPicking && !isEmojiPicking && !isCapturing
+        conversionModeButton.isHidden = !show
+        guard show else { return }
+        if conversionModePaletteApplied != currentPalette {
+            conversionModeButton.setTitleColor(currentPalette.candidateText.uiColor.withAlphaComponent(0.78), for: .normal)
+            conversionModeButton.backgroundColor = currentPalette.background.uiColor
+            conversionModePaletteApplied = currentPalette
+        }
+        let title = conversionMode.displayName
+        if conversionModeButton.title(for: .normal) != title {
+            conversionModeButton.setTitle(title, for: .normal)
+        }
+        conversionModeButton.accessibilityLabel = "変換モード: \(title)"
+        guard predictionStrip.bounds.width > 0 else { return }
+        conversionModeButton.frame = CGRect(
+            x: max(0, predictionStrip.bounds.width - conversionModeButtonWidth - 2),
+            y: 2,
+            width: conversionModeButtonWidth,
+            height: max(0, predictionStripHeight - 4)
+        )
+        predictionStrip.bringSubviewToFront(conversionModeButton)
+    }
+
+    @objc private func conversionModeButtonTapped() {
+        UIDevice.current.playInputClick()
+        conversionMode = conversionMode.toggled
+        var snapshot = settings.snapshot
+        snapshot.conversionMode = conversionMode
+        settings.apply(snapshot)
+        updateConversionModeButton()
+        if !composition.isEmpty && isJapanese {
+            scheduleConversion()
+        }
     }
     /// ペーストボタン: クリップボードの文字列をそのまま文書へ挿入する。
     /// 挿入は定型文と同じ hostInsert（即時確定・文脈へも反映）を通る。フルアクセスが
@@ -2034,6 +2089,14 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         PerfProbe.shared.record("input", since: inputStamp)
         guard !snapshot.isEmpty else { return }
         let service = service
+        let activeMode = conversionMode
+        let boostSurfaces: Set<String>
+        if activeMode == .colloquial && isJapanese && premiumFeaturesEnabled {
+            let enabled = dictionaryStore.enabledPacks()
+            boostSurfaces = dictionaryLibrary.colloquialBoostSurfaces(forKana: snapshot.convertTarget, enabled: enabled)
+        } else {
+            boostSurfaces = []
+        }
         // サービスはプロセス共有なので、世代はプロセス共有の連番で発行する
         // (VC の revision は作り直しで 0 に戻るため, バッチF §10)。
         let generation = ConversionGeneration.shared.next()
@@ -2049,7 +2112,13 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
             }
             // 世代遅れでスキップされたら nil。状態は新しいタスクが持つので触らない。
             let awaitStamp = PerfProbe.stamp()
-            let serviceResult = await service.conversion(for: snapshot, generation: generation, context: contextSnapshot)
+            let serviceResult = await service.conversion(
+                for: snapshot,
+                generation: generation,
+                context: contextSnapshot,
+                mode: activeMode,
+                boostedSurfaces: boostSurfaces
+            )
             guard let serviceResult else {
                 return
             }
@@ -2108,7 +2177,20 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
 
             if needsPrefixConversion {
                 guard !Task.isCancelled, self.revision == requestRevision, self.isLiveDisplayActive else { return }
-                let prefixTop = await service.prefixTopCandidate(for: split.prefix, generation: generation, context: contextSnapshot)
+                let prefixBoost: Set<String>
+                if activeMode == .colloquial && self.isJapanese && self.premiumFeaturesEnabled {
+                    let enabled = self.dictionaryStore.enabledPacks()
+                    prefixBoost = self.dictionaryLibrary.colloquialBoostSurfaces(forKana: split.prefix, enabled: enabled)
+                } else {
+                    prefixBoost = []
+                }
+                let prefixTop = await service.prefixTopCandidate(
+                    for: split.prefix,
+                    generation: generation,
+                    context: contextSnapshot,
+                    mode: activeMode,
+                    boostedSurfaces: prefixBoost
+                )
                 guard !Task.isCancelled, self.revision == requestRevision, self.isLiveDisplayActive else { return }
                 self.liveDisplayState.onConversionResult(
                     convertTarget: snapshot.convertTarget,
@@ -2279,7 +2361,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         // OFF にされたパックのデータはここで解放する (§11)。
         let enabled = dictionaryStore.enabledPacks()
         dictionaryLibrary.evict(keeping: enabled)
-        let extras = dictionaryLibrary.extras(forKana: kana, enabled: enabled)
+        let extras = dictionaryLibrary.extras(forKana: kana, enabled: enabled, mode: conversionMode)
         predictedCandidates = extras.predicted
         packExtraValues = Set(extras.pinned + extras.appended + extras.predicted)
         return DictionaryPackLibrary.mergingPacks(
@@ -2456,8 +2538,9 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         renderPredictionStrip()
         // 変換待ち中の候補帯の有効/無効の見た目 (バッチA §14)。
         applyCandidateAvailability()
-        // 組成・候補の有無が変わるたびにペーストボタンの表示も合わせる。
+        // 組成・候補の有無が変わるたびにペーストボタン・変換モード表示も合わせる。
         updatePasteButton()
+        updateConversionModeButton()
     }
 
     /// 下段の予測キーの文字色。上段の候補文字色を薄めたもので、格下の
@@ -2553,8 +2636,11 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     }
 
     /// 予測帯のスクロールオフセットの許容範囲へのクランプ。
+    /// 右端に変換モード切替ボタンの幅を予約し、予測候補が重ならないようにする。
     private func clampedPredictionOffset(_ offset: CGFloat) -> CGFloat {
-        let maxOffset = max(0, predictionContentWidth - predictionStrip.bounds.width)
+        let reserved = conversionModeButton.isHidden ? 0 : (conversionModeButtonWidth + 4)
+        let visibleWidth = max(0, predictionStrip.bounds.width - reserved)
+        let maxOffset = max(0, predictionContentWidth - visibleWidth)
         return min(max(0, offset), maxOffset)
     }
 

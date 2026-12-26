@@ -78,7 +78,7 @@ final class JoyoKanji {
     }
 
     /// 候補文字列 1 件へのスコア加算量。
-    func adjustment(for candidate: String, penaltyExempt: Bool = false) -> Float {
+    func adjustment(for candidate: String, penaltyExempt: Bool = false, bonusScale: Float = 1.0, penaltyScale: Float = 1.0) -> Float {
         var sawKanji = false
         var outsideCount = 0
         for scalar in candidate.unicodeScalars where JoyoKanji.isKanji(scalar.value) {
@@ -86,8 +86,8 @@ final class JoyoKanji {
             if !allowed.contains(scalar.value) { outsideCount += 1 }
         }
         guard sawKanji else { return 0 }
-        if outsideCount == 0 { return JoyoKanji.bonus }
-        return penaltyExempt ? 0 : -JoyoKanji.penaltyPerKanji * Float(outsideCount)
+        if outsideCount == 0 { return JoyoKanji.bonus * bonusScale }
+        return penaltyExempt ? 0 : -JoyoKanji.penaltyPerKanji * penaltyScale * Float(outsideCount)
     }
 }
 

@@ -20,6 +20,76 @@ func halfWidthForm(_ text: String) -> String? {
     }
 }
 
+/// 変換モード (バッチN)。デフォルトは現行挙動そのままの「標準」。
+public enum ConversionMode: String, Codable, Equatable, CaseIterable, Sendable {
+    case standard
+    case colloquial
+
+    public var displayName: String {
+        switch self {
+        case .standard: return "標準"
+        case .colloquial: return "話し言葉"
+        }
+    }
+
+    public var toggled: ConversionMode {
+        self == .standard ? .colloquial : .standard
+    }
+}
+
+/// 変換モードごとの順位付け・辞書パック優先度パラメータ (バッチN)。
+/// 後から調整しやすいよう一箇所に集約する。
+public struct ConversionModeParameters: Equatable, Sendable {
+    /// 常用漢字ボーナスの倍率 (標準 1.0 / 話し言葉 0.5)。
+    public let joyoBonusScale: Float
+    /// 非常用漢字ペナルティの倍率 (標準 1.0 / 話し言葉 0.5)。
+    public let joyoPenaltyScale: Float
+    /// 短い読み (< 8文字) でランク > 0 の無変換候補に課す K2 キャップを有効にするか。
+    /// 長い読み (>= 8文字) の K3 ハードキャップは常に維持する。
+    public let capShortReadingNoConversion: Bool
+    /// 話し言葉系辞書パック (SNS・推し活・アニメ・ソシャゲー) の優先度を上げるか。
+    public let prioritizeColloquialPacks: Bool
+    /// リランク段で有効な話し言葉系パック候補に与えるスコア加算量 (標準 0.0 / 話し言葉 +1.5)。
+    public let colloquialPackScoreBoost: Float
+
+    public init(
+        joyoBonusScale: Float,
+        joyoPenaltyScale: Float,
+        capShortReadingNoConversion: Bool,
+        prioritizeColloquialPacks: Bool,
+        colloquialPackScoreBoost: Float
+    ) {
+        self.joyoBonusScale = joyoBonusScale
+        self.joyoPenaltyScale = joyoPenaltyScale
+        self.capShortReadingNoConversion = capShortReadingNoConversion
+        self.prioritizeColloquialPacks = prioritizeColloquialPacks
+        self.colloquialPackScoreBoost = colloquialPackScoreBoost
+    }
+
+    public static let standard = ConversionModeParameters(
+        joyoBonusScale: 1.0,
+        joyoPenaltyScale: 1.0,
+        capShortReadingNoConversion: true,
+        prioritizeColloquialPacks: false,
+        colloquialPackScoreBoost: 0.0
+    )
+
+    public static let colloquial = ConversionModeParameters(
+        joyoBonusScale: 0.5,
+        joyoPenaltyScale: 0.5,
+        capShortReadingNoConversion: false,
+        prioritizeColloquialPacks: true,
+        colloquialPackScoreBoost: 1.5
+    )
+
+    public static func forMode(_ mode: ConversionMode) -> ConversionModeParameters {
+        switch mode {
+        case .standard: return .standard
+        case .colloquial: return .colloquial
+        }
+    }
+}
+
 struct LayoutSettings: Codable, Equatable {
     var version = 1
     /// キー配列は固定 (入れ替え機能は 0.3.27 で廃止)。旧設定に残る rows は
@@ -46,6 +116,8 @@ struct LayoutSettings: Codable, Equatable {
     var customAppearance = CustomAppearance()
     /// ライブ変換 (バッチK)。デフォルト OFF。期限切れ時は強制 OFF。
     var liveConversion = false
+    /// 変換モード (バッチN)。デフォルトは「標準」(現行挙動そのまま)。
+    var conversionMode: ConversionMode = .standard
     // 定型文はこの共有設定には含めない。キーボード拡張自身の PhraseStore が持ち、
     // App Group の署名状態に左右されないようにするため（旧データの phrases キーは
     // デコード時に無視される。移行は PhraseStore の legacyPhrases が担う）。
@@ -53,7 +125,7 @@ struct LayoutSettings: Codable, Equatable {
     static let defaults = LayoutSettings()
     static let prefix = "NUMBERKEY_LAYOUT_V1:"
 
-    private enum CodingKeys: String, CodingKey { case version, keyHeight, theme, japanese, flickMode, flickGuideLetters, customizationEnabled, customAppearance, liveConversion }
+    private enum CodingKeys: String, CodingKey { case version, keyHeight, theme, japanese, flickMode, flickGuideLetters, customizationEnabled, customAppearance, liveConversion, conversionMode }
     init() {}
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
@@ -66,6 +138,7 @@ struct LayoutSettings: Codable, Equatable {
         customizationEnabled = try values.decodeIfPresent(Bool.self, forKey: .customizationEnabled) ?? false
         customAppearance = try values.decodeIfPresent(CustomAppearance.self, forKey: .customAppearance) ?? CustomAppearance()
         liveConversion = try values.decodeIfPresent(Bool.self, forKey: .liveConversion) ?? false
+        conversionMode = try values.decodeIfPresent(ConversionMode.self, forKey: .conversionMode) ?? .standard
     }
 
     var isValid: Bool {

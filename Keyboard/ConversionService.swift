@@ -1,5 +1,8 @@
 import Foundation
 import KanaKanjiConverterModuleWithDefaultDictionary
+#if canImport(PhraseStore)
+import PhraseStore
+#endif
 
 /// 変換リクエストの世代番号の発行元 (プロセス共有, バッチF §10)。
 /// ConversionService がプロセスで1つになったため、世代は VC ごとの
@@ -131,8 +134,13 @@ actor ConversionService {
 
     /// 変換結果と、その候補のうち学習対象のもの (確定時に learn(_:from:) へ渡す)。
     /// 世代遅れでスキップした場合は nil。
-    func conversion(for composition: ComposingText, generation: Int, context: String = "")
-        -> (candidates: [String], learning: LearningTargets)? {
+    func conversion(
+        for composition: ComposingText,
+        generation: Int,
+        context: String = "",
+        mode: ConversionMode = .standard,
+        boostedSurfaces: Set<String> = []
+    ) -> (candidates: [String], learning: LearningTargets)? {
         if generation < newestGeneration {
             return nil
         }
@@ -146,14 +154,20 @@ actor ConversionService {
             return ([], .empty)
         }
         learningCandidates.removeAll()
-        let ranked = rankedCandidates(for: composition, converter: converter, context: context, recordLearning: true, emitDiagnostics: true)
+        let ranked = rankedCandidates(for: composition, converter: converter, context: context, mode: mode, boostedSurfaces: boostedSurfaces, recordLearning: true, emitDiagnostics: true)
         return (ranked, LearningTargets(candidates: learningCandidates))
     }
 
     /// ライブ変換のプレフィックス変換 (バッチK / K5)。
     /// 専用セッション (prefixSession) 内で変換器＋リランク (同じ文脈条件付け) だけを実行し先頭 1 件を返す。
     /// 本変換セッションの増分ラティスへ干渉せず、learningCandidates・newestGeneration も変更しない。
-    func prefixTopCandidate(for prefixKana: String, generation: Int, context: String = "") -> String? {
+    func prefixTopCandidate(
+        for prefixKana: String,
+        generation: Int,
+        context: String = "",
+        mode: ConversionMode = .standard,
+        boostedSurfaces: Set<String> = []
+    ) -> String? {
         if generation < newestGeneration {
             return nil
         }
@@ -163,7 +177,7 @@ actor ConversionService {
         var prefixComposition = ComposingText()
         prefixComposition.insertAtCursorPosition(prefixKana, inputStyle: .direct)
         let ranked = (try? converter.withSession(prefixSession) {
-            rankedCandidates(for: prefixComposition, converter: converter, context: context, recordLearning: false, emitDiagnostics: false)
+            rankedCandidates(for: prefixComposition, converter: converter, context: context, mode: mode, boostedSurfaces: boostedSurfaces, recordLearning: false, emitDiagnostics: false)
         }) ?? []
         return ranked.first
     }
@@ -201,7 +215,12 @@ actor ConversionService {
     /// - 読みの非 ASCII 文字数 < 8 (バッチK2):
     ///   変換器ランク > 0 の無変換候補のみをランク 0 の調整後スコア未満へキャップし、
     ///   ランク 0 のカタカナ語 (例: こーひー→コーヒー、いんたーねっと→インターネット) はそのまま残す。
-    static func cappedOrder(candidates: [String], adjustedScores: [Float], reading: String) -> [Int] {
+    static func cappedOrder(
+        candidates: [String],
+        adjustedScores: [Float],
+        reading: String,
+        capShortReading: Bool = true
+    ) -> [Int] {
         guard candidates.count > 1, !reading.isEmpty else {
             return Array(candidates.indices)
         }
@@ -227,7 +246,7 @@ actor ConversionService {
                     capped[i] = capLimit
                 }
             }
-        } else {
+        } else if capShortReading {
             let rank0Score = sanitized[0]
             let capLimit = rank0Score.nextDown
             for i in 1..<candidates.count where isNoConv[i] && capped[i] >= rank0Score {
@@ -279,7 +298,15 @@ actor ConversionService {
         return Array(merged.prefix(limit))
     }
 
-    private func rankedCandidates(for composition: ComposingText, converter: KanaKanjiConverter, context: String, recordLearning: Bool, emitDiagnostics: Bool) -> [String] {
+    private func rankedCandidates(
+        for composition: ComposingText,
+        converter: KanaKanjiConverter,
+        context: String,
+        mode: ConversionMode,
+        boostedSurfaces: Set<String>,
+        recordLearning: Bool,
+        emitDiagnostics: Bool
+    ) -> [String] {
         let convStart = ProcessInfo.processInfo.systemUptime
         let reading = composition.convertTarget
         let primary: (candidates: [String], mainResultsCount: Int, droppedCount: Int)
@@ -322,33 +349,46 @@ actor ConversionService {
         let rankingPath: String
         let reranked: [String]
 
+        let modeParams = ConversionModeParameters.forMode(mode)
+        let packBoost: (String) -> Float = { candidate in
+            modeParams.colloquialPackScoreBoost > 0 && boostedSurfaces.contains(candidate)
+                ? modeParams.colloquialPackScoreBoost : 0
+        }
+
         // LM v3: 文脈条件付きスコア (候補スパンの平均 logprob) に、変換器自身の
-        // 順位プライア (-0.5/位) と常用漢字調整を重ねて最終順位にする。
+        // 順位プライア (-0.5/位) と常用漢字調整 (モード別倍率) を重ねて最終順位にする。
         if Self.scorerOverride == nil && Self.v2ScoreFunctionOverride == nil,
            let scores: [Float] = Self.v3ScoreFunctionOverride?(top, context)
                ?? (Self.contextScorerOverride ?? ContextRerankScorer.shared)?.score(top, context: context) {
             rankingPath = "v3"
             let joyo = JoyoKanji.shared
             let adjusted = top.indices.map { i in
-                scores[i] + (joyo?.adjustment(for: top[i]) ?? 0) - 0.5 * Float(i)
+                scores[i]
+                    + (joyo?.adjustment(for: top[i], bonusScale: modeParams.joyoBonusScale, penaltyScale: modeParams.joyoPenaltyScale) ?? 0)
+                    + packBoost(top[i])
+                    - 0.5 * Float(i)
             }
-            let order = Self.cappedOrder(candidates: top, adjustedScores: adjusted, reading: reading)
+            let order = Self.cappedOrder(candidates: top, adjustedScores: adjusted, reading: reading, capShortReading: modeParams.capShortReadingNoConversion)
             reranked = order.map { top[$0] }
         } else if let scores: [Float] = Self.v2ScoreFunctionOverride?(top)
             ?? (Self.scorerOverride ?? RerankScorer.shared)?.score(top) {
             rankingPath = "v2"
             let joyo = JoyoKanji.shared
             let adjusted = top.indices.map { i in
-                scores[i] + (joyo?.adjustment(for: top[i], penaltyExempt: false) ?? 0)
+                scores[i]
+                    + (joyo?.adjustment(for: top[i], penaltyExempt: false, bonusScale: modeParams.joyoBonusScale, penaltyScale: modeParams.joyoPenaltyScale) ?? 0)
+                    + packBoost(top[i])
             }
-            let order = Self.cappedOrder(candidates: top, adjustedScores: adjusted, reading: reading)
+            let order = Self.cappedOrder(candidates: top, adjustedScores: adjusted, reading: reading, capShortReading: modeParams.capShortReadingNoConversion)
             reranked = order.map { top[$0] }
         } else {
             rankingPath = "none"
+            let adjusted = top.indices.map { i in -Float(i) + packBoost(top[i]) }
             let order = Self.cappedOrder(
                 candidates: top,
-                adjustedScores: top.indices.map { -Float($0) },
-                reading: reading
+                adjustedScores: adjusted,
+                reading: reading,
+                capShortReading: modeParams.capShortReadingNoConversion
             )
             reranked = order.map { top[$0] }
         }

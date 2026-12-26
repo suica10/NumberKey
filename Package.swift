@@ -9,7 +9,10 @@ let package = Package(
     targets: [
         .target(
             name: "KeyboardConversion",
-            dependencies: [.product(name: "KanaKanjiConverterModuleWithDefaultDictionary", package: "AzooKeyKanaKanjiConverter")],
+            dependencies: [
+                .product(name: "KanaKanjiConverterModuleWithDefaultDictionary", package: "AzooKeyKanaKanjiConverter"),
+                "PhraseStore"
+            ],
             path: "Keyboard",
             exclude: ["KeyboardSettings.swift", "KeyboardViewController.swift", "KeyboardCanvas.swift", "MarkedTextSession.swift", "PerfProbe.swift", "Info.plist", "PrivacyInfo.xcprivacy"],
             sources: ["ConversionService.swift", "RerankScorer.swift", "ContextRerankScorer.swift", "JoyoKanji.swift", "SelectionHistory.swift"]
