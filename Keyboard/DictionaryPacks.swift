@@ -181,6 +181,199 @@ struct DictionaryPackData {
 
 private final class DictionaryBundleAnchor {}
 
+// MARK: - 標準地名辞書 (バッチO: 常時有効・設定トグルなし・Full Unlockゲートなし)
+
+/// 日本郵便データから生成した UTF-8 読み順ソート済み TSV (`dictionary_place.tsv`,
+/// 約105k件・3.6MB) をメモリマップして直接二分探索する標準辞書。
+/// 全件パースや `[String: [String]]` 構築を行わないため、起動・初回読み込みは
+/// サブミリ秒、ダーティメモリ増加もほぼ 0 MB に収まる。
+struct StandardPlaceDictionary {
+    static let resourceName = "dictionary_place"
+    private let data: Data
+
+    init(data: Data = Data()) {
+        self.data = data
+    }
+
+    var isEmpty: Bool { data.isEmpty }
+    var byteCount: Int { data.count }
+
+    static func load(from url: URL) -> StandardPlaceDictionary {
+        guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else {
+            return StandardPlaceDictionary()
+        }
+        return StandardPlaceDictionary(data: data)
+    }
+
+    static func loadBundled() -> StandardPlaceDictionary {
+        guard let url = Bundle(for: DictionaryBundleAnchor.self)
+            .url(forResource: resourceName, withExtension: "tsv") else {
+            return StandardPlaceDictionary()
+        }
+        return load(from: url)
+    }
+
+    /// かな読みに完全一致する表記をファイル順に返す (重複除外)。O(log N)。
+    func surfaces(forKana kana: String) -> [String] {
+        guard !kana.isEmpty, !data.isEmpty else { return [] }
+        let target = Array(kana.utf8)
+        return data.withUnsafeBytes { raw -> [String] in
+            let buf = raw.bindMemory(to: UInt8.self)
+            let n = buf.count
+            guard n > 0 else { return [] }
+            var pos = Self.lowerBound(in: buf, target: target)
+            var result: [String] = []
+            while pos < n {
+                let (tab, lineEnd, nextPos) = Self.parseLine(in: buf, from: pos)
+                if tab < 0 {
+                    pos = nextPos
+                    continue
+                }
+                let cmp = Self.compareReading(in: buf, start: pos, end: tab, target: target)
+                if cmp != 0 { break }
+                let sStart = tab + 1
+                if sStart < lineEnd {
+                    let surface = String(decoding: buf[sStart..<lineEnd], as: UTF8.self)
+                    if !result.contains(surface) { result.append(surface) }
+                }
+                pos = nextPos
+            }
+            return result
+        }
+    }
+
+    /// 読みが prefix で始まる (完全一致は除く) 表記を、読みの短い順 → ファイル順に
+    /// limit 件まで返す。範囲特定は二分探索 (O(log N + 範囲内件数)) で、
+    /// 表記文字列のデコードはソート後の上位 limit 件のみ行う。
+    func prefixSurfaces(forPrefix prefix: String, limit: Int) -> [String] {
+        guard !prefix.isEmpty, limit > 0, !data.isEmpty else { return [] }
+        let target = Array(prefix.utf8)
+        return data.withUnsafeBytes { raw -> [String] in
+            let buf = raw.bindMemory(to: UInt8.self)
+            let n = buf.count
+            guard n > 0 else { return [] }
+            var pos = Self.lowerBound(in: buf, target: target)
+            var matches: [(readingLen: Int, order: Int, sStart: Int, sEnd: Int)] = []
+            var order = 0
+            while pos < n {
+                let (tab, lineEnd, nextPos) = Self.parseLine(in: buf, from: pos)
+                if tab < 0 {
+                    pos = nextPos
+                    continue
+                }
+                let rLen = tab - pos
+                if !Self.hasPrefix(in: buf, start: pos, end: tab, prefix: target) {
+                    break
+                }
+                if rLen > target.count, tab + 1 < lineEnd {
+                    matches.append((readingLen: rLen, order: order, sStart: tab + 1, sEnd: lineEnd))
+                    order += 1
+                }
+                pos = nextPos
+            }
+            guard !matches.isEmpty else { return [] }
+            matches.sort { a, b in
+                if a.readingLen != b.readingLen { return a.readingLen < b.readingLen }
+                return a.order < b.order
+            }
+            var result: [String] = []
+            result.reserveCapacity(min(limit, matches.count))
+            for m in matches {
+                let surface = String(decoding: buf[m.sStart..<m.sEnd], as: UTF8.self)
+                if !result.contains(surface) {
+                    result.append(surface)
+                    if result.count >= limit { return result }
+                }
+            }
+            return result
+        }
+    }
+
+    // MARK: - バイト列二分探索ヘルパ
+
+    private static func lineStart(in buf: UnsafeBufferPointer<UInt8>, at pos: Int) -> Int {
+        var i = pos
+        while i > 0 && buf[i - 1] != 0x0A { i -= 1 }
+        return i
+    }
+
+    /// start (行頭) から最初の TAB、改行手前 (CR 除去済み)、次行頭を返す。
+    /// TAB が無い行は tab = -1。
+    private static func parseLine(
+        in buf: UnsafeBufferPointer<UInt8>,
+        from start: Int
+    ) -> (tab: Int, lineEnd: Int, nextPos: Int) {
+        let n = buf.count
+        var i = start
+        var tab = -1
+        while i < n && buf[i] != 0x0A {
+            if tab < 0 && buf[i] == 0x09 { tab = i }
+            i += 1
+        }
+        var end = i
+        if end > start && buf[end - 1] == 0x0D { end -= 1 }
+        let nextPos = (i < n) ? (i + 1) : n
+        return (tab, end, nextPos)
+    }
+
+    private static func compareReading(
+        in buf: UnsafeBufferPointer<UInt8>,
+        start: Int,
+        end: Int,
+        target: [UInt8]
+    ) -> Int {
+        let rLen = end - start
+        let tLen = target.count
+        let m = min(rLen, tLen)
+        for i in 0..<m {
+            let a = buf[start + i]
+            let b = target[i]
+            if a < b { return -1 }
+            if a > b { return 1 }
+        }
+        if rLen < tLen { return -1 }
+        if rLen > tLen { return 1 }
+        return 0
+    }
+
+    private static func hasPrefix(
+        in buf: UnsafeBufferPointer<UInt8>,
+        start: Int,
+        end: Int,
+        prefix: [UInt8]
+    ) -> Bool {
+        let rLen = end - start
+        let pLen = prefix.count
+        guard rLen >= pLen else { return false }
+        for i in 0..<pLen {
+            if buf[start + i] != prefix[i] { return false }
+        }
+        return true
+    }
+
+    /// 読み >= target となる最初の行頭バイト位置を返す (無ければ buf.count)。
+    private static func lowerBound(
+        in buf: UnsafeBufferPointer<UInt8>,
+        target: [UInt8]
+    ) -> Int {
+        let n = buf.count
+        var lo = 0
+        var hi = n
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            let ls = lineStart(in: buf, at: mid)
+            let (tab, _, nextPos) = parseLine(in: buf, from: ls)
+            if tab < 0 || compareReading(in: buf, start: ls, end: tab, target: target) < 0 {
+                lo = nextPos
+            } else {
+                if ls == lo { return lo }
+                hi = ls
+            }
+        }
+        return lo
+    }
+}
+
 // MARK: - 有効状態の保存
 
 final class DictionaryPackStore {
@@ -286,15 +479,21 @@ final class DictionaryPackLibrary: @unchecked Sendable {
     private var cache: [DictionaryPackID: DictionaryPackData] = [:]
     /// 読み込みを依頼済み (キュー投入済み) のパック。二重投入を防ぐ。
     private var requested: Set<DictionaryPackID> = []
+    /// 標準地名辞書 (バッチO: 常時有効、有料ゲート・ON/OFF対象外)。
+    private var placeCache: StandardPlaceDictionary?
+    private var placeRequested = false
     private let loader: (DictionaryPackID) -> DictionaryPackData
+    private let placeLoader: () -> StandardPlaceDictionary
     private let loading: DictionaryPackLoading
     /// 直列キュー: 複数パックを同時にパースしてメモリを圧迫しないよう逐次読む。
     private let loadQueue = DispatchQueue(label: "jp.onejpkey.NumberKey.dictionaryPacks", qos: .utility)
 
     init(loading: DictionaryPackLoading = .synchronous,
-         loader: @escaping (DictionaryPackID) -> DictionaryPackData = { DictionaryPackData.loadBundled($0) }) {
+         loader: @escaping (DictionaryPackID) -> DictionaryPackData = { DictionaryPackData.loadBundled($0) },
+         placeLoader: @escaping () -> StandardPlaceDictionary = { StandardPlaceDictionary.loadBundled() }) {
         self.loading = loading
         self.loader = loader
+        self.placeLoader = placeLoader
     }
 
     /// 有効なパックだけを、初回利用時に読み込む。OFF のパックには触れない。
@@ -381,6 +580,44 @@ final class DictionaryPackLibrary: @unchecked Sendable {
         loadQueue.sync {}
     }
 
+    /// 標準地名辞書の先読みを依頼する (常時有効・購入状態に依らず呼ぶ)。
+    func prefetchStandard() {
+        requestPlaceLoad()
+    }
+
+    /// 読み込み済みの標準地名辞書を返す。未読込なら background 方式では
+    /// キューへ投入して nil、synchronous 方式ではその場で読み込む。
+    func availablePlaceData() -> StandardPlaceDictionary? {
+        lock.lock()
+        if let cached = placeCache { lock.unlock(); return cached }
+        lock.unlock()
+        switch loading {
+        case .synchronous:
+            let loaded = placeLoader()
+            lock.lock()
+            if let raced = placeCache { lock.unlock(); return raced }
+            placeCache = loaded
+            lock.unlock()
+            return loaded
+        case .background:
+            requestPlaceLoad()
+            return nil
+        }
+    }
+
+    private func requestPlaceLoad() {
+        lock.lock()
+        guard placeCache == nil, !placeRequested else { lock.unlock(); return }
+        placeRequested = true
+        lock.unlock()
+        loadQueue.async { [self] in
+            let loaded = placeLoader()
+            lock.lock()
+            if placeCache == nil { placeCache = loaded }
+            lock.unlock()
+        }
+    }
+
     private func requestLoad(_ id: DictionaryPackID) {
         lock.lock()
         guard cache[id] == nil, !requested.contains(id) else { lock.unlock(); return }
@@ -394,7 +631,7 @@ final class DictionaryPackLibrary: @unchecked Sendable {
         }
     }
 
-    /// 有効な全パックから、かな読みに完全一致する表記をパック順に集める。
+    /// 有効な全パック＋標準地名辞書から、かな読みに完全一致する表記を集める。
     func surfaces(forKana kana: String, store: DictionaryPackStore) -> [String] {
         guard !kana.isEmpty else { return [] }
         let enabled = store.enabledPacks()
@@ -402,6 +639,11 @@ final class DictionaryPackLibrary: @unchecked Sendable {
         for id in DictionaryPackID.allCases where enabled.contains(id) {
             guard let pack = availableData(for: id) else { continue }
             for surface in pack.surfaces(forKana: kana) where !result.contains(surface) {
+                result.append(surface)
+            }
+        }
+        if let place = availablePlaceData(), !place.isEmpty {
+            for surface in place.surfaces(forKana: kana) where !result.contains(surface) {
                 result.append(surface)
             }
         }
@@ -447,6 +689,13 @@ final class DictionaryPackLibrary: @unchecked Sendable {
                 } else {
                     if !pinned.contains(surface) && !appended.contains(surface) { appended.append(surface) }
                 }
+            }
+        }
+        // 標準地名辞書 (バッチO): 話し言葉ブースト対象外。常に appended 帯へ合流する。
+        if let place = availablePlaceData(), !place.isEmpty {
+            for surface in place.surfaces(forKana: kana)
+            where !pinned.contains(surface) && !appended.contains(surface) {
+                appended.append(surface)
             }
         }
         var predicted: [String] = []
@@ -513,6 +762,11 @@ final class DictionaryPackLibrary: @unchecked Sendable {
                 result.append(surface)
             }
         }
+        if let place = availablePlaceData(), !place.isEmpty {
+            for surface in place.surfaces(forKana: kana) where !result.contains(surface) {
+                result.append(surface)
+            }
+        }
         return result
     }
 
@@ -536,6 +790,13 @@ final class DictionaryPackLibrary: @unchecked Sendable {
         for id in DictionaryPackID.allCases where id != .sns && enabled.contains(id) {
             guard let pack = availableData(for: id) else { continue }
             for surface in pack.prefixSurfaces(forPrefix: kana, limit: 10)
+            where !exact.contains(surface) && !result.contains(surface) {
+                result.append(surface)
+                if result.count >= 10 { return result }
+            }
+        }
+        if let place = availablePlaceData(), !place.isEmpty {
+            for surface in place.prefixSurfaces(forPrefix: kana, limit: 10)
             where !exact.contains(surface) && !result.contains(surface) {
                 result.append(surface)
                 if result.count >= 10 { return result }

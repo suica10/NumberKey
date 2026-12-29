@@ -1304,6 +1304,8 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         super.viewDidAppear(animated)
         KeyboardSettings.recordActivation()
         captureClipboard()
+        // 標準地名辞書 (バッチO) は購入状態に関係なく先読みする (mmap のみで軽量)。
+        dictionaryLibrary.prefetchStandard()
         // 表示完了後に、有効な辞書パックを専用キューで先読みする (バッチA §1)。
         // 有料機能として無効な間は読まない。有効集合は共有設定をその場で
         // 読むので、アプリ側で切り替えた直後でも新しい集合で先読みする。
@@ -2351,16 +2353,16 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     private func insertPackExtras(_ list: [String], kana: String) -> [String] {
         guard isJapanese else { packExtraValues = []; predictedCandidates = []; return list }
         // 辞書パックは有料機能。無効な間は、ON/OFF の設定自体はそのままに
-        // 適用だけを止める（購入すれば設定どおりに即戻る）。使えない間は
-        // パース済みデータも捨てる (バッチF §11。設定は消さない)。
-        guard premiumFeaturesEnabled else {
+        // 有料パックの適用だけを止め、パース済みデータも捨てる (バッチF §11)。
+        // 標準地名辞書 (バッチO) は基本入力の範囲として購入状態に関係なく常時適用する。
+        let enabled: Set<DictionaryPackID>
+        if premiumFeaturesEnabled {
+            enabled = dictionaryStore.enabledPacks()
+            dictionaryLibrary.evict(keeping: enabled)
+        } else {
             dictionaryLibrary.evict(keeping: [])
-            packExtraValues = []; predictedCandidates = []; return list
+            enabled = []
         }
-        // 有効集合は変換1回につき1回だけ取得し、収集すべてで使い回す (§8-2)。
-        // OFF にされたパックのデータはここで解放する (§11)。
-        let enabled = dictionaryStore.enabledPacks()
-        dictionaryLibrary.evict(keeping: enabled)
         let extras = dictionaryLibrary.extras(forKana: kana, enabled: enabled, mode: conversionMode)
         predictedCandidates = extras.predicted
         packExtraValues = Set(extras.pinned + extras.appended + extras.predicted)
